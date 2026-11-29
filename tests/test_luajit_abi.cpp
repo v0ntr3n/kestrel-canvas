@@ -488,7 +488,25 @@ bool testLua226CompatShimToluaIsClassAndSafeWidgetCast() {
 
         return "isclass_and_cast_verified"
     )LUA";
-    return vm.evalExpectString(verifyIsClass, "isclass_and_cast_verified", "Tolua .isclass / cast Shim Error");
+    CHECK_ABI(vm.evalExpectString(verifyIsClass, "isclass_and_cast_verified", "Tolua .isclass / cast Shim Error"));
+
+    // Simulate C++ AutoreleasePool freeing an un-retained Widget userdata (setting *ubox = nullptr):
+    // tolua.isnull(deadUd) MUST be true and tolua.cast(deadUd, "Widget") MUST return nil (JsonUiCache.lua:23).
+    void** ubox = static_cast<void**>(lua_newuserdata(vm.L, sizeof(void*)));
+    int dummyAlive = 42;
+    *ubox = &dummyAlive;
+    lua_setglobal(vm.L, "__test_cached_widget_ud");
+    CHECK_ABI(luaL_dostring(vm.L, R"LUA(
+        assert(tolua.isnull(__test_cached_widget_ud) == false, "live ubox must not be isnull")
+        assert(tolua.cast(__test_cached_widget_ud, "Widget") ~= nil, "live ubox cast must be non-nil")
+    )LUA") == 0);
+    *ubox = nullptr;
+    CHECK_ABI(luaL_dostring(vm.L, R"LUA(
+        assert(tolua.isnull(__test_cached_widget_ud) == true, "expired ubox must be isnull")
+        assert(tolua.cast(__test_cached_widget_ud, "Widget") == nil, "tolua.cast on expired ubox must return nil")
+        assert(tolua.cast(__test_cached_widget_ud, "CCLayer") == nil, "tolua.cast(expired, CCLayer) must return nil")
+    )LUA") == 0);
+    return true;
 }
 
 bool testWin32InProcessCrtHygiene() {

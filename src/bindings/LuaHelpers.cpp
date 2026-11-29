@@ -729,6 +729,20 @@ ax::ui::Widget::TextureResType resolveWidgetTexArg(
         : ax::ui::Widget::TextureResType::LOCAL;
 }
 
+int hook_Widget_clone(lua_State* L) {
+    auto* self = lb::getAxObject<ax::ui::Widget>(L, 1);
+    if (!self) {
+        gclient::diagnostics::CrashAndTelemetry::log(
+            gclient::diagnostics::LogLevel::Warn,
+            "LuaHelpers",
+            "Widget:clone() called on null/expired userdata — returning nil");
+        lua_pushnil(L);
+        return 1;
+    }
+    pushAxObj(L, self->clone());
+    return 1;
+}
+
 int hook_Widget_addNode(lua_State* L) {
     auto* self = lb::getAxObject<ax::ui::Widget>(L, 1);
     auto* child = lb::getAxObject<ax::Node>(L, 2);
@@ -2101,6 +2115,7 @@ void RegisterAssetLoaderHooks(lua_State* L) {
     wrapMetatableMethods(L, "ax.Label", kLabelHooks);
 
     static constexpr luaL_Reg kWidgetCommonHooks[] = {
+        {"clone", hook_Widget_clone},
         {"addNode", hook_Widget_addNode},
         {"removeNode", hook_Widget_removeNode},
         {"removeNodeByTag", hook_Widget_removeNodeByTag},

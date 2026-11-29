@@ -245,8 +245,16 @@ do
     local c = _orig_tolua_cast(u, t)
     return (type(c) == "userdata") and c or nil
   end
+  tolua.isnull = function(obj)
+    if obj == nil then return true end
+    if type(obj) == "table" then return rawget(obj, "__isnull") == true end
+    if _orig_tolua_isnull and type(obj) == "userdata" then return _orig_tolua_isnull(obj) end
+    return false
+  end
+
   tolua.cast = function(obj, typeName)
     if obj == nil then return nil end
+    if type(obj) == "userdata" and tolua.isnull(obj) then return nil end
     if type(typeName) ~= "string" or typeName == "" or typeName:sub(1, 1) == "<" then return obj end
     local mapped = _toluaTypeMap[typeName] or typeName
     if _orig_tolua_cast and type(obj) == "userdata" then
@@ -276,11 +284,6 @@ do
     return obj
   end
 
-  tolua.isnull = function(obj)
-    if obj == nil then return true end
-    if _orig_tolua_isnull and type(obj) == "userdata" then return _orig_tolua_isnull(obj) end
-    return false
-  end
 
   if not tolua.getpeer then
     local _peers = setmetatable({}, { __mode = "k" })
@@ -873,9 +876,40 @@ bool tryLoadHostRuntimeShim(lua_State* L) {
 
 } // namespace
 
+int l_compat_tolua_isnull(lua_State* L) {
+    if (lua_isnil(L, 1)) {
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    if (lua_type(L, 1) == LUA_TUSERDATA && lua_objlen(L, 1) >= sizeof(void*)) {
+        void* const* ubox = static_cast<void* const*>(lua_touserdata(L, 1));
+        lua_pushboolean(L, (!ubox || *ubox == nullptr) ? 1 : 0);
+        return 1;
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
 bool InstallLua226CompatShim(lua_State* L) {
     if (!L) return false;
     const int topBefore = lua_gettop(L);
+
+    lua_getglobal(L, "tolua");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_setglobal(L, "tolua");
+    }
+    lua_getfield(L, -1, "isnull");
+    if (!lua_isfunction(L, -1)) {
+        lua_pop(L, 1);
+        lua_pushcfunction(L, l_compat_tolua_isnull);
+        lua_setfield(L, -2, "isnull");
+    } else {
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
 
     std::string fullSource;
     fullSource.reserve(20480);
