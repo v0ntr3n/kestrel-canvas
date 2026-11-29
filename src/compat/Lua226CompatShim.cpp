@@ -182,6 +182,7 @@ do
     CCArmature = "ccs.Armature", Armature = "ccs.Armature",
     CCArmatureAnimation = "ccs.ArmatureAnimation", ArmatureAnimation = "ccs.ArmatureAnimation",
     CCBone = "ccs.Bone", Bone = "ccs.Bone", CCSkin = "ccs.Skin", Skin = "ccs.Skin",
+    CCBatchNode = "ccs.BatchNode", BatchNode = "ccs.BatchNode",
     SpineLuaAnimation = "SpineLuaAnimation",
   }
 
@@ -237,8 +238,16 @@ do
 )LUA",
     R"LUA(
   local _orig_tolua_type = tolua.rawtype or tolua.type
+  local _luaReg = (type(debug) == "table" and type(debug.getregistry) == "function") and debug.getregistry() or nil
+  local function _safeOrigCast(u, t)
+    if type(t) ~= "string" or t == "" or t:sub(1, 1) == "<" then return nil end
+    if _luaReg and type(_luaReg[t]) ~= "table" then return nil end
+    local c = _orig_tolua_cast(u, t)
+    return (type(c) == "userdata") and c or nil
+  end
   tolua.cast = function(obj, typeName)
     if obj == nil then return nil end
+    if type(typeName) ~= "string" or typeName == "" or typeName:sub(1, 1) == "<" then return obj end
     local mapped = _toluaTypeMap[typeName] or typeName
     if _orig_tolua_cast and type(obj) == "userdata" then
       if mapped == "axui.Widget" then
@@ -257,10 +266,10 @@ do
         local rt = tostring(_orig_tolua_type(obj) or "")
         if rt:find("Scale9Sprite", 1, true) then return obj end
       end
-      local casted = _orig_tolua_cast(obj, mapped)
+      local casted = _safeOrigCast(obj, mapped)
       if casted ~= nil then return casted end
       if mapped ~= typeName then
-        casted = _orig_tolua_cast(obj, typeName)
+        casted = _safeOrigCast(obj, typeName)
         if casted ~= nil then return casted end
       end
     end
@@ -701,6 +710,24 @@ do
       _defCls(axui.Button, "disableTitleStroke", function(self)
         local r = self.getTitleRenderer and self:getTitleRenderer()
         if r then return _disableStroke(r) end
+      end)
+      _defCls(axui.Button, "setTitleOffsetPosition", function(self, x, y)
+        local r = self.getTitleRenderer and self:getTitleRenderer()
+        if r and r.setPosition then
+          local px = r.getPositionX and r:getPositionX() or 0
+          local py = r.getPositionY and r:getPositionY() or 0
+          local dx = type(x) == "table" and (tonumber(x.x or x[1]) or 0) or (tonumber(x) or 0)
+          local dy = type(x) == "table" and (tonumber(x.y or x[2]) or 0) or (tonumber(y) or 0)
+          r:setPosition(px + dx, py + dy)
+        end
+      end)
+      _defCls(axui.Button, "setTitleOffsetY", function(self, y)
+        local r = self.getTitleRenderer and self:getTitleRenderer()
+        if r and r.setPosition then
+          local px = r.getPositionX and r:getPositionX() or 0
+          local py = r.getPositionY and r:getPositionY() or 0
+          r:setPosition(px, py + (tonumber(y) or 0))
+        end
       end)
     end
   end

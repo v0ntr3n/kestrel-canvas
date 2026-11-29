@@ -390,7 +390,10 @@ bool testLua226CompatShimToluaIsClassAndSafeWidgetCast() {
                 if type(o) ~= "userdata" then return o end
                 local curType = udMeta[o] and udMeta[o].__tolua_type
                 local targetMt = reg[targetType]
-                if not targetMt then return nil end
+                -- Exact reproduction of Axmol tolua_bnd_cast (tolua_map.c:412 + tolua_push.c:25):
+                -- when targetMt is absent from LUA_REGISTRYINDEX, tolua_pushusertype pushes nothing
+                -- and tolua_bnd_cast returns arg 2 (the targetType string itself)!
+                if not targetMt then return targetType end
                 if curType and supers[curType] and supers[curType][targetType] then
                     return o
                 end
@@ -432,7 +435,7 @@ bool testLua226CompatShimToluaIsClassAndSafeWidgetCast() {
             getDescription = function() return "Armature" end,
         })
         ccs.Bone = makeIsClass("ccs.Bone", "ax.Node", {
-            getDescription = function() return "Bone" end,
+            getDescription = function() return "<Node | Tag = -1" end,
         })
 
         _G.__getTestState = function()
@@ -453,8 +456,11 @@ bool testLua226CompatShimToluaIsClassAndSafeWidgetCast() {
         assert(tolua.type(afterWidgetCast) == "ccs.Bone",
                "tolua.cast(bone, 'Widget') corrupted metatable to: " .. tostring(tolua.type(afterWidgetCast)))
         local afterDescCast = tolua.cast(afterWidgetCast, afterWidgetCast:getDescription())
-        assert(tolua.type(afterDescCast) == "ccs.Bone",
-               "tolua.cast(bone, 'Bone') failed: " .. tostring(tolua.type(afterDescCast)))
+        assert(type(afterDescCast) == "userdata" and tolua.type(afterDescCast) == "ccs.Bone",
+               "tolua.cast(bone, '<Node | Tag = -1') returned non-Bone: " .. type(afterDescCast) .. " / " .. tostring(tolua.type(afterDescCast)))
+        local afterUnkCast = tolua.cast(afterDescCast, "UnregisteredLegacyClass")
+        assert(type(afterUnkCast) == "userdata" and tolua.type(afterUnkCast) == "ccs.Bone",
+               "tolua.cast(bone, 'UnregisteredLegacyClass') returned non-userdata: " .. type(afterUnkCast))
 
         local btn = axui.Button:create()
         btn:setShaderWithVertexShaderByteArray("vsh", "0.299")

@@ -850,6 +850,82 @@ int hook_Button_disableTitleStroke(lua_State* L) {
     return 0;
 }
 
+int hook_Button_setTitleOffsetPosition(lua_State* L) {
+    if (auto* self = lb::getAxObject<ax::ui::Button>(L, 1)) {
+        if (auto* tr = self->getTitleRenderer()) {
+            ax::Vec2 delta(0.0f, 0.0f);
+            if (!readLuaVec2(L, 2, delta)) {
+                delta.x = static_cast<float>(lua_tonumber(L, 2));
+                delta.y = static_cast<float>(lua_tonumber(L, 3));
+            }
+            tr->setPosition(tr->getPositionX() + delta.x, tr->getPositionY() + delta.y);
+        }
+    }
+    return 0;
+}
+
+int hook_Button_setTitleOffsetY(lua_State* L) {
+    if (auto* self = lb::getAxObject<ax::ui::Button>(L, 1)) {
+        if (auto* tr = self->getTitleRenderer()) {
+            tr->setPositionY(tr->getPositionY() + static_cast<float>(lua_tonumber(L, 2)));
+        }
+    }
+    return 0;
+}
+
+// Fixes Axmol tolua_bnd_cast stack bug (tolua_map.c:412 + tolua_push.c:25): when `target` has no
+// registered metatable in LUA_REGISTRYINDEX (e.g. Node::getDescription() -> "<Node | Tag = -1"),
+// `tolua_pushusertype_internal` returns without pushing anything and `tolua_bnd_cast` returns arg 2
+// (the typeName string!) instead of nil/userdata. Also enforces RTTI guards on Widget/SpriteBatchNode.
+int hook_tolua_cast(lua_State* L) {
+    if (lua_isnil(L, 1)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    if (lua_type(L, 1) != LUA_TUSERDATA) {
+        lua_pushvalue(L, 1);
+        return 1;
+    }
+    void* ptr = tolua_tousertype(L, 1, nullptr);
+    if (!ptr) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const char* target = lua_tostring(L, 2);
+    if (!target || !*target || target[0] == '<') {
+        lua_pushvalue(L, 1);
+        return 1;
+    }
+    luaL_getmetatable(L, target);
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pop(L, 1);
+
+    const std::string_view tview(target);
+    if (tview == "axui.Widget") {
+        if (!dynamic_cast<ax::ui::Widget*>(static_cast<ax::Object*>(ptr))) {
+            lua_pushvalue(L, 1);
+            return 1;
+        }
+    } else if (tview == "ax.SpriteBatchNode") {
+        if (!dynamic_cast<ax::SpriteBatchNode*>(static_cast<ax::Object*>(ptr))) {
+            lua_pushvalue(L, 1);
+            return 1;
+        }
+    }
+
+    const int topBefore = lua_gettop(L);
+    tolua_pushusertype(L, ptr, target);
+    if (lua_gettop(L) <= topBefore || !lua_isuserdata(L, -1)) {
+        lua_settop(L, topBefore);
+        lua_pushnil(L);
+    }
+    return 1;
+}
+
 int hook_Text_enableShadow(lua_State* L) {
     if (auto* self = lb::getAxObject<ax::ui::Text>(L, 1)) {
         ax::Color3B c = ax::Color3B::BLACK;
@@ -1913,6 +1989,8 @@ void RegisterAssetLoaderHooks(lua_State* L) {
         {"loadTextureDisabled", hook_Button_loadTextureDisabled},
         {"enableTitleStroke", hook_Button_enableTitleStroke},
         {"disableTitleStroke", hook_Button_disableTitleStroke},
+        {"setTitleOffsetPosition", hook_Button_setTitleOffsetPosition},
+        {"setTitleOffsetY", hook_Button_setTitleOffsetY},
     };
     static constexpr luaL_Reg kTextHooks[] = {
         {"enableStroke", hookEnableOutline<ax::ui::Text>},
@@ -1927,6 +2005,13 @@ void RegisterAssetLoaderHooks(lua_State* L) {
     }
     wrapMetatableMethods(L, "axui.Button", kButtonHooks);
     wrapMetatableMethods(L, "axui.Text", kTextHooks);
+
+    lua_getglobal(L, "tolua");
+    if (lua_istable(L, -1)) {
+        lua_pushcfunction(L, hook_tolua_cast);
+        lua_setfield(L, -2, "cast");
+    }
+    lua_pop(L, 1);
 
     registerRichTextBindingsInternal(L);
     registerSpineBindings(L);
