@@ -861,6 +861,30 @@ int hook_Text_enableShadow(lua_State* L) {
     return 0;
 }
 
+int hook_Node_setShaderWithVertexShaderByteArray(lua_State* L) {
+    auto* node = lb::getAxObject<ax::Node>(L, 1);
+    if (!node) return 0;
+    const char* fsh = lua_tostring(L, 3);
+    const std::string_view fsrc(fsh ? fsh : "");
+    const bool isGray = (fsrc.find("0.299") != std::string_view::npos) ||
+                        (fsrc.find("0.189") != std::string_view::npos) ||
+                        (fsrc == "GRAY");
+
+    ax::Node* target = node;
+    if (auto* w = dynamic_cast<ax::ui::Widget*>(node)) {
+        if (auto* vr = w->getVirtualRenderer()) target = vr;
+    }
+
+    if (auto* s9 = dynamic_cast<ax::ui::Scale9Sprite*>(target)) {
+        s9->setState(isGray ? ax::ui::Scale9Sprite::State::GRAY : ax::ui::Scale9Sprite::State::NORMAL);
+    } else if (auto* sp = dynamic_cast<ax::Sprite*>(target)) {
+        sp->setProgramState(isGray ? ax::backend::ProgramType::GRAY_SCALE
+                                   : ax::backend::ProgramType::POSITION_TEXTURE_COLOR);
+    }
+    lua_pushvalue(L, 1);
+    return 1;
+}
+
 int hook_Node_getTextHeight(lua_State* L) {
     if (auto* txt = lb::getAxObject<ax::ui::Text>(L, 1)) {
         lua_pushnumber(L, txt->getVirtualRendererSize().height);
@@ -1833,7 +1857,10 @@ void RegisterAssetLoaderHooks(lua_State* L) {
         {"setMovementLoopByName", hook_ArmatureAnimation_setMovementLoopByName},
     };
     static constexpr luaL_Reg kDirectorHooks[] = {{"getCurrentTime", hook_Director_getCurrentTime}};
-    static constexpr luaL_Reg kNodeHooks[]     = {{"getTextHeight", hook_Node_getTextHeight}};
+    static constexpr luaL_Reg kNodeHooks[]     = {
+        {"getTextHeight", hook_Node_getTextHeight},
+        {"setShaderWithVertexShaderByteArray", hook_Node_setShaderWithVertexShaderByteArray},
+    };
     static constexpr luaL_Reg kSpriteHooks[]   = {
         {"create", hookCreateSpriteLike<ax::Sprite, "ax.Sprite">},
         {"createWithSpriteFrameName", hookCreateWithFrameNameLike<ax::Sprite, "ax.Sprite", true>},

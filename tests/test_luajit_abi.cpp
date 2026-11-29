@@ -325,6 +325,161 @@ bool testLua226CompatShimStrokeAndRichText() {
     return vm.evalExpectString(verifyScript, "stroke_and_richtext_verified", "Stroke/RichText Shim Lua Error");
 }
 
+bool testLua226CompatShimToluaIsClassAndSafeWidgetCast() {
+    ScopedLuaVm vm;
+    CHECK_ABI(vm.L != nullptr);
+
+    const char* setupIsClassEnv = R"LUA(
+        local reg = {}
+        local supers = {}
+        local udMeta = {}
+
+        local function registerSuper(sub, sup)
+            supers[sub] = supers[sub] or {}
+            supers[sub][sup] = true
+            if supers[sup] then
+                for k, v in pairs(supers[sup]) do supers[sub][k] = v end
+            end
+        end
+
+        local function makeIsClass(typeName, baseTypeName, methods)
+            local mt = methods or {}
+            mt.__tolua_type = typeName
+            local baseMt = baseTypeName and reg[baseTypeName] or nil
+            if baseMt then
+                registerSuper(typeName, baseTypeName)
+                setmetatable(mt, {
+                    __index = function(_, k) return baseMt[k] end
+                })
+            end
+            mt.__index = function(obj, k)
+                if type(obj) == "userdata" then
+                    local cur = udMeta[obj]
+                    while cur do
+                        local v = rawget(cur, k)
+                        if v ~= nil then return v end
+                        cur = cur.__base_mt
+                    end
+                    return nil
+                end
+                local v = rawget(mt, k)
+                if v ~= nil then return v end
+                return baseMt and rawget(baseMt, k) or nil
+            end
+            mt.__base_mt = baseMt
+            reg[typeName] = mt
+
+            local cls = { [".isclass"] = true }
+            setmetatable(cls, mt)
+            rawset(mt, "create", rawget(mt, "create") or function()
+                local u = newproxy(true)
+                local um = getmetatable(u)
+                udMeta[u] = mt
+                um.__index = mt.__index
+                return u
+            end)
+            return cls
+        end
+
+        tolua = {
+            type = function(o)
+                if type(o) == "userdata" and udMeta[o] then return udMeta[o].__tolua_type end
+                return type(o)
+            end,
+            cast = function(o, targetType)
+                if type(o) ~= "userdata" then return o end
+                local curType = udMeta[o] and udMeta[o].__tolua_type
+                local targetMt = reg[targetType]
+                if not targetMt then return nil end
+                if curType and supers[curType] and supers[curType][targetType] then
+                    return o
+                end
+                udMeta[o] = targetMt
+                return o
+            end,
+        }
+
+        local lastOutline, lastState, lastSize, lastTouch = nil, nil, nil, nil
+        local titleR = { enableOutline = function(_, c, s) lastOutline = { c = c, s = s } end }
+        local s9Virt = { setState = function(_, st) lastState = st end }
+
+        ax = {
+            Object = makeIsClass("ax.Object", nil, {}),
+        }
+        ax.Node = makeIsClass("ax.Node", "ax.Object", {
+            setContentSize = function(_, a, b) lastSize = { a = a, b = b } end,
+            getContentSize = function() return { width = 88, height = 44 } end,
+        })
+        ax.Sprite = makeIsClass("ax.Sprite", "ax.Node", {
+            getDescription = function() return "Sprite" end,
+        })
+        ax.SpriteFrameCache = makeIsClass("ax.SpriteFrameCache", "ax.Object", {
+            getSpriteFrameByName = function(_, name) return "frame:" .. tostring(name) end,
+        })
+        ax.SpriteFrameCache.getInstance = function() return ax.SpriteFrameCache:create() end
+
+        axui = {}
+        axui.Widget = makeIsClass("axui.Widget", "ax.Node", {
+            addTouchEventListener = function(self, cb) lastTouch = cb end,
+            getVirtualRenderer = function() return s9Virt end,
+        })
+        axui.Button = makeIsClass("axui.Button", "axui.Widget", {
+            getTitleRenderer = function() return titleR end,
+        })
+
+        ccs = {}
+        ccs.Armature = makeIsClass("ccs.Armature", "ax.Node", {
+            getDescription = function() return "Armature" end,
+        })
+        ccs.Bone = makeIsClass("ccs.Bone", "ax.Node", {
+            getDescription = function() return "Bone" end,
+        })
+
+        _G.__getTestState = function()
+            return { outline = lastOutline, state = lastState, size = lastSize, touch = lastTouch }
+        end
+    )LUA";
+    CHECK_ABI(luaL_dostring(vm.L, setupIsClassEnv) == 0);
+    CHECK_ABI(gclient::compat::InstallLua226CompatShim(vm.L));
+
+    const char* verifyIsClass = R"LUA(
+        local bone = ccs.Bone:create()
+        assert(tolua.type(bone) == "ccs.Bone", "expected ccs.Bone")
+        assert(type(bone.setShaderWithVertexShaderByteArray) == "function",
+               "userdata ccs.Bone did not inherit setShaderWithVertexShaderByteArray from ax.Node metatable")
+        assert(bone:setShaderWithVertexShaderByteArray("vsh", "0.299") == bone)
+
+        local afterWidgetCast = tolua.cast(bone, "Widget")
+        assert(tolua.type(afterWidgetCast) == "ccs.Bone",
+               "tolua.cast(bone, 'Widget') corrupted metatable to: " .. tostring(tolua.type(afterWidgetCast)))
+        local afterDescCast = tolua.cast(afterWidgetCast, afterWidgetCast:getDescription())
+        assert(tolua.type(afterDescCast) == "ccs.Bone",
+               "tolua.cast(bone, 'Bone') failed: " .. tostring(tolua.type(afterDescCast)))
+
+        local btn = axui.Button:create()
+        btn:setShaderWithVertexShaderByteArray("vsh", "0.299")
+        btn:enableTitleStroke(ccc3(11, 22, 33), 3)
+        btn:setSize(CCSize(200, 60))
+        local clicked = 0
+        btn:addTouchEventListener({ tag = 9 }, function(owner, _sender, ev)
+            if owner.tag == 9 and ev == TOUCH_EVENT_ENDED then clicked = clicked + 1 end
+        end)
+        local st = __getTestState()
+        assert(st.state == 1, "expected Scale9 gray state=1")
+        assert(st.outline and st.outline.c.r == 11 and st.outline.s == 3, "Button userdata enableTitleStroke failed")
+        assert(st.size and st.size.a.width == 200, "Button userdata setSize failed")
+        assert(type(st.touch) == "function", "Button userdata addTouchEventListener wrapper missing")
+        st.touch(btn, TOUCH_EVENT_ENDED)
+        assert(clicked == 1, "Button 2-arg touch callback did not fire")
+
+        local sfc = CCSpriteFrameCache:sharedSpriteFrameCache()
+        assert(sfc:spriteFrameByName("login_bg.png") == "frame:login_bg.png")
+
+        return "isclass_and_cast_verified"
+    )LUA";
+    return vm.evalExpectString(verifyIsClass, "isclass_and_cast_verified", "Tolua .isclass / cast Shim Error");
+}
+
 bool testWin32InProcessCrtHygiene() {
 #ifdef _WIN32
     HMODULE hLua = ::GetModuleHandleW(L"lua51.dll");
@@ -360,6 +515,7 @@ int main() {
     suite.run("03_Amf3NativeModule_SparseFloatKeys_And_MalformedOomGuard", testAmf3NativeModuleRoundTripAndFuzzGuards);
     suite.run("04_Lua226CompatShim_Geometry_Handler_BMFont_And_WidgetCallbacks", testLua226CompatShimRuntimeBridges);
     suite.run("04b_Lua226CompatShim_Stroke_TitleStroke_Shadow_And_RichTextAliases", testLua226CompatShimStrokeAndRichText);
+    suite.run("04c_Lua226CompatShim_ToluaIsClassMetatable_And_SafeWidgetCast", testLua226CompatShimToluaIsClassAndSafeWidgetCast);
     suite.run("05_Win32InProcess_Lua51Exports_And_ZeroLegacyCrtHygiene", testWin32InProcessCrtHygiene);
     return suite.finishWithBanner();
 }

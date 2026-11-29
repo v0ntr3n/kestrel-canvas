@@ -37,6 +37,37 @@ do
     end
   end
 
+  local function _clsMt(cls)
+    if type(cls) == "table" and rawget(cls, ".isclass") then
+      local mt = getmetatable(cls)
+      if type(mt) == "table" then return mt end
+    end
+    return cls
+  end
+  local function _setCls(cls, k, fn)
+    if type(cls) ~= "table" or k == nil or fn == nil then return end
+    local dst = _clsMt(cls)
+    rawset(dst, k, fn)
+    if dst ~= cls and rawget(cls, k) ~= nil then rawset(cls, k, fn) end
+  end
+  local function _hasMt(mt, k)
+    local cur = mt
+    while type(cur) == "table" do
+      if rawget(cur, k) ~= nil then return true end
+      cur = getmetatable(cur)
+    end
+    return false
+  end
+  local function _defCls(cls, k, fn)
+    if type(cls) ~= "table" or k == nil or fn == nil then return end
+    local dst = _clsMt(cls)
+    if dst ~= cls then
+      if not _hasMt(dst, k) then rawset(dst, k, rawget(cls, k) or fn) end
+    elseif cls[k] == nil then
+      rawset(cls, k, fn)
+    end
+  end
+
   ax.Handler = ax.Handler or {}
   _seq(ax.Handler, 0, [[
     NODE MENU_CLICKED CALLFUNC SCHEDULE TOUCHES KEYPAD ACCELEROMETER
@@ -141,14 +172,17 @@ do
   local _toluaTypeMap = {
     CCNodeRGBA = "ax.Node", CCLayerRGBA = "ax.Layer", CCTMXTiledMap = "ax.TMXTiledMap",
     CCLabelTTF = "ax.Label", CCLabelBMFont = "ax.Label",
-    CCScale9Sprite = "axui.Scale9Sprite", CCEditBox = "axui.EditBox",
+    CCScale9Sprite = "axui.Scale9Sprite", Scale9Sprite = "axui.Scale9Sprite",
+    CCEditBox = "axui.EditBox", EditBox = "axui.EditBox",
     TouchGroup = "TouchGroup", UILayer = "TouchGroup", RichText = "axui.RichText",
     Panel = "axui.Layout", TextButton = "axui.Button", DragPanel = "axui.ScrollView",
     Label = "axui.Text", UILabel = "axui.Text", Text = "axui.Text", TextArea = "axui.Text",
     LabelAtlas = "axui.TextAtlas", UILabelAtlas = "axui.TextAtlas", TextAtlas = "axui.TextAtlas",
     LabelBMFont = "axui.TextBMFont", UILabelBMFont = "axui.TextBMFont", TextBMFont = "axui.TextBMFont",
-    CCArmature = "ccs.Armature", CCArmatureAnimation = "ccs.ArmatureAnimation",
-    CCBone = "ccs.Bone", CCSkin = "ccs.Skin",
+    CCArmature = "ccs.Armature", Armature = "ccs.Armature",
+    CCArmatureAnimation = "ccs.ArmatureAnimation", ArmatureAnimation = "ccs.ArmatureAnimation",
+    CCBone = "ccs.Bone", Bone = "ccs.Bone", CCSkin = "ccs.Skin", Skin = "ccs.Skin",
+    SpineLuaAnimation = "SpineLuaAnimation",
   }
 
   for n in ([[
@@ -159,6 +193,7 @@ do
     ScrollView TableView TableViewCell ControlButton
   ]]):gmatch("%S+") do
     _toluaTypeMap["CC" .. n] = "ax." .. n
+    if _toluaTypeMap[n] == nil then _toluaTypeMap[n] = "ax." .. n end
     _G["CC" .. n] = ax[n]
   end
 
@@ -201,10 +236,27 @@ do
   CCBone, CCSkin = ccs.Bone, ccs.Skin
 )LUA",
     R"LUA(
+  local _orig_tolua_type = tolua.rawtype or tolua.type
   tolua.cast = function(obj, typeName)
     if obj == nil then return nil end
     local mapped = _toluaTypeMap[typeName] or typeName
     if _orig_tolua_cast and type(obj) == "userdata" then
+      if mapped == "axui.Widget" then
+        local bt = rawget(_G, "BTUtil")
+        if bt and type(bt.checkType) == "function" then
+          local okChk, isW = pcall(bt.checkType, bt, obj, "Widget")
+          if okChk and not isW then return obj end
+        elseif _orig_tolua_type then
+          local rt = tostring(_orig_tolua_type(obj) or "")
+          if rt ~= "" and rt ~= "userdata" and rt ~= "ax.Node" and rt ~= "ax.Object"
+             and not rt:find("^axui%.") and not rt:find("^ccui%.") and rt ~= "TouchGroup" then
+            return obj
+          end
+        end
+      elseif mapped == "ax.SpriteBatchNode" and _orig_tolua_type then
+        local rt = tostring(_orig_tolua_type(obj) or "")
+        if rt:find("Scale9Sprite", 1, true) then return obj end
+      end
       local casted = _orig_tolua_cast(obj, mapped)
       if casted ~= nil then return casted end
       if mapped ~= typeName then
@@ -238,6 +290,8 @@ do
     }, { __index = ax.Label })
   end
 
+)LUA",
+    R"LUA(
   do
     local function _eachChild(node, fn)
       local list = (type(node.getChildren) == "function" and (node:getChildren() or {}))
@@ -403,9 +457,9 @@ do
   end
 
   if ax.Director then
-    ax.Director.sharedDirector  = ax.Director.sharedDirector or function() return ax.Director:getInstance() end
-    ax.Director.getOpenGLView   = ax.Director.getOpenGLView or function(self) return self:getRenderView() end
-    ax.Director.setDisplayStats = ax.Director.setDisplayStats or ax.Director.setStatsDisplay
+    _defCls(ax.Director, "sharedDirector", function() return ax.Director:getInstance() end)
+    _defCls(ax.Director, "getOpenGLView", function(self) return self:getRenderView() end)
+    _defCls(ax.Director, "setDisplayStats", ax.Director.setStatsDisplay)
   end
   CCEGLView = { sharedOpenGLView = function() return ax.Director:getInstance():getRenderView() end }
 
@@ -436,18 +490,18 @@ do
   end
 
   if ax.TextureCache then
-    ax.TextureCache.sharedTextureCache = ax.TextureCache.sharedTextureCache or function() return ax.Director:getInstance():getTextureCache() end
-    ax.TextureCache.dumpCachedTextureInfo = ax.TextureCache.dumpCachedTextureInfo or function(self)
+    _defCls(ax.TextureCache, "sharedTextureCache", function() return ax.Director:getInstance():getTextureCache() end)
+    _defCls(ax.TextureCache, "dumpCachedTextureInfo", function(self)
       if self.getCachedTextureInfo then print(self:getCachedTextureInfo()) end
-    end
-    ax.TextureCache.textureForKey = ax.TextureCache.textureForKey or ax.TextureCache.getTextureForKey
+    end)
+    _defCls(ax.TextureCache, "textureForKey", ax.TextureCache.getTextureForKey)
   end
 
   local function _bindSingleton(cls, sharedFn, purgeFn, aliasDst, aliasSrc)
     if not cls then return end
-    if sharedFn then cls[sharedFn] = cls[sharedFn] or function() return cls:getInstance() end end
-    if purgeFn  then cls[purgeFn]  = cls[purgeFn]  or function() return cls:destroyInstance() end end
-    if aliasDst and aliasSrc then cls[aliasDst] = cls[aliasDst] or cls[aliasSrc] end
+    if sharedFn then _defCls(cls, sharedFn, function() return cls:getInstance() end) end
+    if purgeFn  then _defCls(cls, purgeFn,  function() return cls:destroyInstance() end) end
+    if aliasDst and aliasSrc then _defCls(cls, aliasDst, cls[aliasSrc]) end
   end
   _bindSingleton(ax.SpriteFrameCache,    "sharedSpriteFrameCache",    "purgeSharedSpriteFrameCache", "spriteFrameByName", "getSpriteFrameByName")
   _bindSingleton(ax.FileUtils,           "sharedFileUtils")
@@ -492,20 +546,30 @@ do
   end
 )LUA",
     R"LUA(
+  local function _applyCompatShader(self, _vsh, fsh)
+    if not self then return self end
+    local fsrc = tostring(fsh or "")
+    local isGray = (fsrc:find("0.299", 1, true) ~= nil) or (fsrc:find("0.189", 1, true) ~= nil) or (fsrc == "GRAY")
+    local tgt = (type(self.getVirtualRenderer) == "function" and self:getVirtualRenderer()) or self
+    if type(tgt.setState) == "function" then
+      pcall(tgt.setState, tgt, isGray and 1 or 0)
+    end
+    return self
+  end
   if ax.Node then
-    ax.Node.setZOrder              = ax.Node.setZOrder or ax.Node.setLocalZOrder
-    ax.Node.getZOrder              = ax.Node.getZOrder or ax.Node.getLocalZOrder
-    ax.Node.setVertexZ             = ax.Node.setVertexZ or ax.Node.setPositionZ
-    ax.Node.getVertexZ             = ax.Node.getVertexZ or ax.Node.getPositionZ
-    ax.Node.boundingBox            = ax.Node.boundingBox or ax.Node.getBoundingBox
-    ax.Node.numberOfRunningActions = ax.Node.numberOfRunningActions or ax.Node.getNumberOfRunningActions
-    ax.Node.removeFromParentAndCleanup   = ax.Node.removeFromParentAndCleanup or function(self) return self:removeFromParent() end
-    ax.Node.removeAllChildrenWithCleanup = ax.Node.removeAllChildrenWithCleanup or function(self) return self:removeAllChildren() end
-    ax.Node.pauseSchedulerAndActions     = ax.Node.pauseSchedulerAndActions or ax.Node.pause
-    ax.Node.resumeSchedulerAndActions    = ax.Node.resumeSchedulerAndActions or ax.Node.resume
-    ax.Node.setShaderWithVertexShaderByteArray = ax.Node.setShaderWithVertexShaderByteArray or function(self) return self end
-    ax.Node.setSize = ax.Node.setSize or function(self, a, b) if b ~= nil then return self:setContentSize(a, b) end return self:setContentSize(a) end
-    ax.Node.getSize = ax.Node.getSize or function(self) return self:getContentSize() end
+    _defCls(ax.Node, "setZOrder",              ax.Node.setLocalZOrder)
+    _defCls(ax.Node, "getZOrder",              ax.Node.getLocalZOrder)
+    _defCls(ax.Node, "setVertexZ",             ax.Node.setPositionZ)
+    _defCls(ax.Node, "getVertexZ",             ax.Node.getPositionZ)
+    _defCls(ax.Node, "boundingBox",            ax.Node.getBoundingBox)
+    _defCls(ax.Node, "numberOfRunningActions", ax.Node.getNumberOfRunningActions)
+    _defCls(ax.Node, "removeFromParentAndCleanup",   function(self) return self:removeFromParent() end)
+    _defCls(ax.Node, "removeAllChildrenWithCleanup", function(self) return self:removeAllChildren() end)
+    _defCls(ax.Node, "pauseSchedulerAndActions",     ax.Node.pause)
+    _defCls(ax.Node, "resumeSchedulerAndActions",    ax.Node.resume)
+    _defCls(ax.Node, "setShaderWithVertexShaderByteArray", _applyCompatShader)
+    _defCls(ax.Node, "setSize", function(self, a, b) if b ~= nil then return self:setContentSize(a, b) end return self:setContentSize(a) end)
+    _defCls(ax.Node, "getSize", function(self) return self:getContentSize() end)
   end
 
   if ax.Layer then
@@ -566,39 +630,38 @@ do
 
     kCCTouchesAllAtOnce = kCCTouchesAllAtOnce or 0
     kCCTouchesOneByOne  = kCCTouchesOneByOne or 1
-    ax.Layer.setTouchEnabled = ax.Layer.setTouchEnabled or function(self, en) _st(self).enabled = en and true or false; _rebuild(self) end
-    ax.Layer.isTouchEnabled  = ax.Layer.isTouchEnabled or function(self) return _st(self).enabled end
-    ax.Layer.setTouchMode    = ax.Layer.setTouchMode or function(self, m)
+    _defCls(ax.Layer, "setTouchEnabled", function(self, en) _st(self).enabled = en and true or false; _rebuild(self) end)
+    _defCls(ax.Layer, "isTouchEnabled",  function(self) return _st(self).enabled end)
+    _defCls(ax.Layer, "setTouchMode",    function(self, m)
       local s = _st(self); s.mode = tonumber(m) or 1
       local wantMulti = (s.mode == 0)
       if s.isMulti ~= wantMulti then s.isMulti = wantMulti; _rebuild(self) end
-    end
-    ax.Layer.getTouchMode    = ax.Layer.getTouchMode or function(self) return _st(self).mode or 1 end
-    ax.Layer.setSwallowsTouches = ax.Layer.setSwallowsTouches or function(self, b) _st(self).swallows = b and true or false; _rebuild(self) end
-    ax.Layer.isSwallowsTouches  = ax.Layer.isSwallowsTouches or function(self) return _st(self).swallows end
-    ax.Layer.setTouchPriority = ax.Layer.setTouchPriority or function(self, p) _st(self).priority = tonumber(p) or 0 end
-    ax.Layer.getTouchPriority = ax.Layer.getTouchPriority or function(self) return _st(self).priority end
-    ax.Layer.registerScriptTouchHandler = ax.Layer.registerScriptTouchHandler or function(self, fn, isMulti, prio, swallows)
+    end)
+    _defCls(ax.Layer, "getTouchMode",    function(self) return _st(self).mode or 1 end)
+    _defCls(ax.Layer, "setSwallowsTouches", function(self, b) _st(self).swallows = b and true or false; _rebuild(self) end)
+    _defCls(ax.Layer, "isSwallowsTouches",  function(self) return _st(self).swallows end)
+    _defCls(ax.Layer, "setTouchPriority", function(self, p) _st(self).priority = tonumber(p) or 0 end)
+    _defCls(ax.Layer, "getTouchPriority", function(self) return _st(self).priority end)
+    _defCls(ax.Layer, "registerScriptTouchHandler", function(self, fn, isMulti, prio, swallows)
       local s = _st(self)
       s.handler, s.isMulti, s.priority, s.swallows = fn, isMulti and true or false, tonumber(prio) or s.priority, swallows and true or false
       s.mode = s.isMulti and 0 or 1
       _rebuild(self)
-    end
-    ax.Layer.unregisterScriptTouchHandler = ax.Layer.unregisterScriptTouchHandler or function(self)
-      _st(self).handler = nil; _rebuild(self)
-    end
-    ax.Layer.setKeypadEnabled = ax.Layer.setKeypadEnabled or function(self, en) _st(self).keypad = en and true or false end
-    ax.Layer.isKeypadEnabled  = ax.Layer.isKeypadEnabled or function(self) return _st(self).keypad or false end
-    ax.Layer.registerScriptKeypadHandler = ax.Layer.registerScriptKeypadHandler or function(self, fn) _st(self).keypadHandler = fn end
-    ax.Layer.unregisterScriptKeypadHandler = ax.Layer.unregisterScriptKeypadHandler or function(self) _st(self).keypadHandler = nil end
+    end)
+    _defCls(ax.Layer, "unregisterScriptTouchHandler", function(self) _st(self).handler = nil; _rebuild(self) end)
+    _defCls(ax.Layer, "setKeypadEnabled", function(self, en) _st(self).keypad = en and true or false end)
+    _defCls(ax.Layer, "isKeypadEnabled",  function(self) return _st(self).keypad or false end)
+    _defCls(ax.Layer, "registerScriptKeypadHandler", function(self, fn) _st(self).keypadHandler = fn end)
+    _defCls(ax.Layer, "unregisterScriptKeypadHandler", function(self) _st(self).keypadHandler = nil end)
   end
-
+)LUA",
+    R"LUA(
   if ax.ScrollView then
-    ax.ScrollView.setMinAndMaxScale = ax.ScrollView.setMinAndMaxScale or function(self, minS, maxS)
+    _defCls(ax.ScrollView, "setMinAndMaxScale", function(self, minS, maxS)
       if minS and self.setMinScale then self:setMinScale(minS) end
       if maxS and self.setMaxScale then self:setMaxScale(maxS) end
-    end
-    ax.ScrollView.setTouchPriority = ax.ScrollView.setTouchPriority or function() end
+    end)
+    _defCls(ax.ScrollView, "setTouchPriority", function() end)
   end
 
   do
@@ -613,11 +676,12 @@ do
     end
     for _, _lbl in ipairs({ ax.Label, axui.Text, axui.TextBMFont }) do
       if _lbl then
-        _lbl.enableStroke  = _lbl.enableStroke  or _enableStroke
-        _lbl.disableStroke = _lbl.disableStroke or _disableStroke
+        _defCls(_lbl, "enableStroke",  _enableStroke)
+        _defCls(_lbl, "disableStroke", _disableStroke)
+        _defCls(_lbl, "getVirtualRenderer", function(self) return self end)
         if _lbl.enableShadow then
           local _origSh = _lbl.enableShadow
-          _lbl.enableShadow = function(self, a1, a2, a3)
+          _setCls(_lbl, "enableShadow", function(self, a1, a2, a3)
             if type(a1) == "table" and a1.r == nil and (a1.width ~= nil or a1.x ~= nil) then
               local op = tonumber(a2) or 255
               if op > 0 and op <= 1 then op = math.floor(op * 255 + 0.5) end
@@ -625,26 +689,26 @@ do
               return _origSh(self, ccc4(0, 0, 0, op), off, math.floor(tonumber(a3) or 0))
             end
             return _origSh(self, a1, a2, a3)
-          end
+          end)
         end
       end
     end
     if axui.Button then
-      axui.Button.enableTitleStroke = axui.Button.enableTitleStroke or function(self, c3, size)
+      _defCls(axui.Button, "enableTitleStroke", function(self, c3, size)
         local r = self.getTitleRenderer and self:getTitleRenderer()
         if r then return _enableStroke(r, c3, size) end
-      end
-      axui.Button.disableTitleStroke = axui.Button.disableTitleStroke or function(self)
+      end)
+      _defCls(axui.Button, "disableTitleStroke", function(self)
         local r = self.getTitleRenderer and self:getTitleRenderer()
         if r then return _disableStroke(r) end
-      end
+      end)
     end
   end
 )LUA",
     R"LUA(
-  if ax.Label then
+  if ax.Label and ax.Label.create then
     local _origCreate = ax.Label.create
-    ax.Label.create = function(cls, text, fontName, fontSize, dims, hAlign, vAlign)
+    _setCls(ax.Label, "create", function(cls, text, fontName, fontSize, dims, hAlign, vAlign)
       if text == nil then return _origCreate(cls) end
       local fn, fs = tostring(fontName or "Arial"), tonumber(fontSize) or 20
       if fn:sub(-4):lower() == ".fnt" and ax.Label.createWithBMFont then
@@ -654,7 +718,7 @@ do
         return ax.Label:createWithTTF(tostring(text), fn, fs, dims or CCSizeZero, hAlign or 0, vAlign or 0)
       end
       return ax.Label:createWithSystemFont(tostring(text), fn, fs, dims or CCSizeZero, hAlign or 0, vAlign or 0)
-    end
+    end)
   end
 
   local function _wrapTargetCb(origFn)
@@ -668,28 +732,28 @@ do
   end
 
   if axui.Widget then
-    axui.Widget.setSize         = function(self, a, b) if b ~= nil then return self:setContentSize(a, b) end return self:setContentSize(a) end
-    axui.Widget.getSize         = function(self) return self:getContentSize() end
-    axui.Widget.getWidgetByName = axui.Widget.getWidgetByName or function(self, n) return axui.Helper:seekWidgetByName(self, n) end
-    axui.Widget.getWidgetByTag  = axui.Widget.getWidgetByTag or function(self, t) return axui.Helper:seekWidgetByTag(self, t) end
+    _setCls(axui.Widget, "setSize",         function(self, a, b) if b ~= nil then return self:setContentSize(a, b) end return self:setContentSize(a) end)
+    _setCls(axui.Widget, "getSize",         function(self) return self:getContentSize() end)
+    _defCls(axui.Widget, "getWidgetByName", function(self, n) return axui.Helper:seekWidgetByName(self, n) end)
+    _defCls(axui.Widget, "getWidgetByTag",  function(self, t) return axui.Helper:seekWidgetByTag(self, t) end)
     if axui.Widget.addTouchEventListener then
-      axui.Widget.addTouchEventListener = _wrapTargetCb(axui.Widget.addTouchEventListener)
+      _setCls(axui.Widget, "addTouchEventListener", _wrapTargetCb(axui.Widget.addTouchEventListener))
     end
   end
 
   for _, name in ipairs({ "Text", "TextBMFont", "TextField" }) do
     local cls = axui[name]
     if cls then
-      cls.setText        = cls.setText or cls.setString
-      cls.getStringValue = cls.getStringValue or cls.getString
+      _defCls(cls, "setText",        cls.setString)
+      _defCls(cls, "getStringValue", cls.getString)
     end
   end
   if axui.TextAtlas then
-    axui.TextAtlas.setStringValue = axui.TextAtlas.setStringValue or axui.TextAtlas.setString
-    axui.TextAtlas.getStringValue = axui.TextAtlas.getStringValue or axui.TextAtlas.getString
+    _defCls(axui.TextAtlas, "setStringValue", axui.TextAtlas.setString)
+    _defCls(axui.TextAtlas, "getStringValue", axui.TextAtlas.getString)
   end
   if axui.CheckBox then
-    axui.CheckBox.addEventListenerCheckBox = _wrapTargetCb(axui.CheckBox.addEventListener or axui.CheckBox.addEventListenerCheckBox)
+    _setCls(axui.CheckBox, "addEventListenerCheckBox", _wrapTargetCb(axui.CheckBox.addEventListener or axui.CheckBox.addEventListenerCheckBox))
   end
 end
 )LUA",
