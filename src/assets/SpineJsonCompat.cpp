@@ -145,8 +145,8 @@ void normalizeCurveKeyframes(
             const double t1 = getObjNum(kf, "time", 0.0);
             const double t2 = getObjNum(nextKf, "time", 0.0);
             const double dt = t2 - t1;
-            const std::array<double, MaxChannels> v1 = evalChannels(kf, i);
-            const std::array<double, MaxChannels> v2 = evalChannels(nextKf, i + 1u);
+            const std::array<double, MaxChannels> v1 = evalChannels(kf, 0u);
+            const std::array<double, MaxChannels> v2 = evalChannels(nextKf, 1u);
 
             JsonValue arr;
             arr.type = JsonValue::Type::Array;

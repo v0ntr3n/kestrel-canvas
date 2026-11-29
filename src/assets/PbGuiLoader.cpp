@@ -395,12 +395,28 @@ cocos2d::ui::Margin MakeOptMargin(const CSLayoutParameter& lp) {
                                lp.has_margindown() ? lp.margindown() : 0.0f);
 }
 
+std::string ResolveGuiFontName(const std::string& rawFont, const std::string& baseDir = {}) {
+    if (rawFont.empty()) return rawFont;
+    const std::string resolved = ResolveLocalAssetPath(rawFont, baseDir);
+    if (DoesExactAssetFileExist(resolved)) return resolved;
+    if (rawFont.find('/') == std::string::npos && rawFont.find('\\') == std::string::npos) {
+        const std::string inFonts = ResolveLocalAssetPath("fonts/" + rawFont, std::string());
+        if (DoesExactAssetFileExist(inFonts)) return inFonts;
+    }
+    return rawFont;
+}
+
 template <typename Scale9WidgetT>
 void ApplyScale9CapAndSize(Scale9WidgetT* widget, const CSOptions& opt) {
     if (!widget || !opt.has_scale9enable() || !opt.scale9enable()) return;
     widget->setCapInsets(MakeOptCapInsets(opt));
-    if (opt.has_scale9width() && opt.has_scale9height()) {
+    if (opt.has_scale9width() && opt.has_scale9height() &&
+        opt.scale9width() > 0.0f && opt.scale9height() > 0.0f) {
         widget->setContentSize(cocos2d::CCSize(opt.scale9width(), opt.scale9height()));
+    } else if ((!opt.has_ignoresize() || !opt.ignoresize()) &&
+               opt.has_width() && opt.has_height() &&
+               opt.width() > 0.0f && opt.height() > 0.0f) {
+        widget->setContentSize(cocos2d::CCSize(opt.width(), opt.height()));
     }
 }
 
@@ -572,7 +588,7 @@ void ApplyButtonOptions(cocos2d::ui::Button* button,
     ApplyScale9CapAndSize(button, opt);
 
     if (opt.has_text()) button->setTitleText(opt.text());
-    if (opt.has_fontname()) button->setTitleFontName(opt.fontname().c_str());
+    if (opt.has_fontname()) button->setTitleFontName(ResolveGuiFontName(opt.fontname(), baseDir).c_str());
     if (opt.has_fontsize()) button->setTitleFontSize(static_cast<float>(opt.fontsize()));
     if (opt.has_textcolorr() || opt.has_textcolorg() || opt.has_textcolorb()) {
         button->setTitleColor(MakeOptColor3B(opt.has_textcolorr(), opt.textcolorr(),
@@ -615,7 +631,7 @@ void ApplyLabelOptions(cocos2d::ui::Label* label, const CSOptions& opt) {
     if (opt.has_touchscaleenable()) label->setTouchScaleChangeEnabled(opt.touchscaleenable());
     const int fontSize = (opt.has_fontsize() && opt.fontsize() > 0) ? opt.fontsize() : 20;
     if (opt.has_fontsize()) label->setFontSize(opt.fontsize());
-    if (opt.has_fontname()) label->setFontName(opt.fontname());
+    if (opt.has_fontname()) label->setFontName(ResolveGuiFontName(opt.fontname()));
     if (opt.has_halignment()) {
         label->setTextHorizontalAlignment(static_cast<cocos2d::CCTextAlignment>(opt.halignment()));
     }
@@ -637,15 +653,20 @@ void ApplyLabelOptions(cocos2d::ui::Label* label, const CSOptions& opt) {
     const float refHeight           = (areaH > 0.0f) ? areaH : optH;
     const float singleLineThreshold = static_cast<float>(fontSize) * 1.6f;
 
-    if (areaW > 0.0f && areaH > 0.0f && refHeight > singleLineThreshold) {
-        label->ignoreContentAdaptWithSize(false);
+    if (areaW > 0.0f && refHeight > singleLineThreshold) {
+        label->ignoreContentAdaptWithSize(true);
         label->setTextAreaSize(cocos2d::CCSize(areaW, 0.0f));
         if (auto* ttf = dynamic_cast<ax::Label*>(label->getVirtualRenderer())) {
             ttf->setDimensions(areaW, 0.0f);
-            const float targetH = std::max(areaH, ttf->getContentSize().height);
-            label->setContentSize(cocos2d::CCSize(areaW, targetH));
-            label->setTextAreaSize(cocos2d::CCSize(areaW, 0.0f));
-            ttf->setDimensions(areaW, 0.0f);
+            ttf->setScaleX(1.0f);
+            ttf->setScaleY(1.0f);
+        }
+    } else if (!optIgnoreSize && areaW > 0.0f && areaH > 0.0f) {
+        label->ignoreContentAdaptWithSize(false);
+        label->setTextAreaSize(cocos2d::CCSize(areaW, areaH));
+        label->setContentSize(cocos2d::CCSize(areaW, areaH));
+        if (auto* ttf = dynamic_cast<ax::Label*>(label->getVirtualRenderer())) {
+            ttf->setDimensions(areaW, areaH);
             ttf->setScaleX(1.0f);
             ttf->setScaleY(1.0f);
         }
@@ -881,13 +902,15 @@ void ApplySliderOptions(cocos2d::ui::Slider* slider,
 
 void ApplyTextFieldOptions(cocos2d::ui::TextField* tf, const CSOptions& opt) {
     if (!tf) return;
-    if (opt.has_touchsizewidth() && opt.has_touchsizeheight()) {
+    if (opt.has_touchsizewidth() && opt.has_touchsizeheight() &&
+        opt.touchsizewidth() > 0.0f && opt.touchsizeheight() > 0.0f) {
+        tf->setTouchAreaEnabled(true);
         tf->setTouchSize(cocos2d::CCSize(opt.touchsizewidth(), opt.touchsizeheight()));
     }
     if (opt.has_placeholder()) tf->setPlaceHolder(opt.placeholder());
     if (opt.has_text()) tf->setString(opt.text());
     if (opt.has_fontsize()) tf->setFontSize(opt.fontsize());
-    if (opt.has_fontname()) tf->setFontName(opt.fontname());
+    if (opt.has_fontname()) tf->setFontName(ResolveGuiFontName(opt.fontname()));
     if (opt.has_maxlengthenable()) {
         tf->setMaxLengthEnabled(opt.maxlengthenable());
         if (opt.maxlengthenable() && opt.has_maxlength()) tf->setMaxLength(opt.maxlength());
@@ -940,6 +963,8 @@ struct TrackedActionNodeEntry {
 };
 
 struct WidgetActionGroup {
+    CSAnimation                         pbAnimation;
+    std::string                         sourceFileName;
     std::vector<std::string>            registeredKeys;
     std::vector<TrackedActionNodeEntry> entries;
 
@@ -1028,6 +1053,10 @@ public:
         }
     }
 
+    const std::vector<std::shared_ptr<WidgetActionGroup>>& groups() const noexcept {
+        return m_groups;
+    }
+
 private:
     ax::ui::Widget*                                 m_ownerWidget = nullptr;
     bool                                            m_isRootGuard = false;
@@ -1104,6 +1133,8 @@ void RegisterGuiAnimations(const CSAnimation& anim,
 
     ax::Vector<cocostudio::ActionObject*> actionVec;
     auto                                  group = std::make_shared<WidgetActionGroup>();
+    group->pbAnimation    = anim;
+    group->sourceFileName = sourceFileName;
     std::vector<ax::ui::Widget*>          boundTargets;
 
     for (int i = 0; i < anim.actionlist_size(); ++i) {
@@ -1568,6 +1599,12 @@ cocos2d::ui::Widget* PbGuiLoader::CreateWidgetFromPb(const CSWidget& pbWidget,
                 widget->addChild(child);
             }
         } else if (kind == GuiWidgetKind::ListView) {
+            if (auto* lp = child->getLayoutParameter();
+                lp && lp->getLayoutType() != ax::ui::LayoutParameter::Type::LINEAR) {
+                auto* lin = ax::ui::LinearLayoutParameter::create();
+                lin->setMargin(lp->getMargin());
+                child->setLayoutParameter(lin);
+            }
             static_cast<cocos2d::ui::ListView*>(widget)->pushBackCustomItem(child);
         } else {
             widget->addChild(child);
@@ -1643,6 +1680,24 @@ cocos2d::CCNode* PbGuiLoader::CreateSceneFromPbRoot(const CSSceneRoot& root,
     (void)root;
     (void)baseDir;
     return nullptr;
+#endif
+}
+
+void PbGuiLoader::RebindClonedGuiAnimations(const cocos2d::ui::Widget* srcRoot,
+                                            cocos2d::ui::Widget* dstRoot) {
+#if defined(GCLIENT_ENABLE_COCOS2DX) || !defined(GCLIENT_STANDALONE_BUILD)
+    if (!srcRoot || !dstRoot) return;
+    auto* comp = const_cast<cocos2d::ui::Widget*>(srcRoot)->getComponent("__gclient_action_root_guard__");
+    auto* guard = dynamic_cast<WidgetActionGuardComponent*>(comp);
+    if (!guard) return;
+    for (const auto& grp : guard->groups()) {
+        if (grp && grp->pbAnimation.actionlist_size() > 0) {
+            RegisterGuiAnimations(grp->pbAnimation, grp->sourceFileName, dstRoot);
+        }
+    }
+#else
+    (void)srcRoot;
+    (void)dstRoot;
 #endif
 }
 

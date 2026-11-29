@@ -810,15 +810,20 @@ void Platform::logout() {
         std::error_code ec;
         std::filesystem::remove(utf8ToFsPath(cookieJar), ec);
     }
+#if GCLIENT_HTTP_HAS_CURL
+    gclient::http::clearSharedCookies();
+#endif
 
+    static constexpr const char* kLogoutOkJson =
+        "{\"errornu\":\"0\",\"errordesc\":\"ok\",\"code\":0}";
     if (provider) {
         provider->logout([this](bool ok) {
             if (!shuttingDown_.load()) {
-                receiveCallBack(kLogout, ok ? kHttpSuccess : kHttpFailed, "{\"code\":0}");
+                receiveCallBack(kLogout, ok ? kHttpSuccess : kHttpFailed, kLogoutOkJson);
             }
         });
     } else {
-        receiveCallBack(kLogout, kHttpSuccess, "{\"code\":0}");
+        receiveCallBack(kLogout, kHttpSuccess, kLogoutOkJson);
     }
 }
 
@@ -829,14 +834,14 @@ bool Platform::isLogined() const {
 
 std::string Platform::getHost() const {
     const std::string envMapi = firstNonEmptyEnv({"KESTREL_MAPI_URL", "COBALT_MAPI_URL", "GCLIENT_MAPI_URL"});
+    if (!envMapi.empty()) {
+        std::string trimmed = trimCopy(envMapi);
+        while (!trimmed.empty() && trimmed.back() == '/') trimmed.pop_back();
+        if (!trimmed.empty()) return trimmed;
+    }
     std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const char* key = isDebugEnv_ ? "host_debug" : "host";
     if (!gameConfig_.hasKey(key)) {
-        if (!envMapi.empty()) {
-            std::string trimmed = trimCopy(envMapi);
-            while (!trimmed.empty() && trimmed.back() == '/') trimmed.pop_back();
-            return trimmed;
-        }
         log("release", std::string("error get ") + key + " from game_config");
         return "null";
     }
@@ -1026,6 +1031,7 @@ void Platform::getHash(const std::string& jsonParams) {
     }
     if (spec.requireLoginPid && pidCopy.empty()) {
         log("release", "not login");
+        receiveCallBack(spec.eventId, kHttpFailed, "{\"errornu\":\"102\",\"errordesc\":\"not login\"}");
         return;
     }
     const std::string url = getHost() + getStandAlone() + "/" + spec.endpoint + "/?pid=" + pidCopy +
@@ -1041,6 +1047,11 @@ void Platform::getHashWithSimulation(const std::string& jsonParams) {
         std::lock_guard<std::recursive_mutex> lock(stateMutex_);
         hostOverride = simulationHashHost_;
         pidCopy = pid_;
+    }
+    if (spec.requireLoginPid && pidCopy.empty()) {
+        log("release", "not login");
+        receiveCallBack(spec.eventId, kHttpFailed, "{\"errornu\":\"102\",\"errordesc\":\"not login\"}");
+        return;
     }
     const std::string baseHost = (spec.useSimulationHost && !hostOverride.empty()) ? hostOverride : getHost();
     const std::string url = baseHost + getStandAlone() + "/" + spec.endpoint + "/?pid=" + pidCopy +
@@ -1240,7 +1251,14 @@ void Platform::doCustomWebViewAction(const std::string& jsonParams) {
     }
     invokeCapabilityShim("doCustomWebViewAction", jsonParams);
 }
-void Platform::quit()                                              { invokeCapabilityShim("quit"); }
+void Platform::quit() {
+    invokeCapabilityShim("quit");
+#if defined(GCLIENT_ENABLE_COCOS2DX)
+    if (auto* dir = ax::Director::getInstance()) {
+        dir->end();
+    }
+#endif
+}
 void Platform::sendTracking(const std::string& ev, const std::string& j) { invokeCapabilityShim("sendTracking", ev + " " + j); }
 void Platform::retention(const std::string& jsonParams)            { invokeCapabilityShim("retention", jsonParams); }
 void Platform::sendLog(const std::string& jsonParams)              { invokeCapabilityShim("sendLog", jsonParams); }

@@ -180,6 +180,7 @@ std::string postQueryMap(const std::string& baseUrl,
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &gclient::http::detail::appendWriteCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errBuf);
+    gclient::http::attachSharedCookieEngine(curl);
     if (cancelFlag) {
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(

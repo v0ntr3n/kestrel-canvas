@@ -438,8 +438,11 @@ public:
                 if (std::isfinite(winSize.width) && std::isfinite(winSize.height) &&
                     winSize.width >= 1.0f && winSize.height >= 1.0f) {
                     if (auto* rt = ax::RenderTexture::create(
-                            static_cast<int>(winSize.width), static_cast<int>(winSize.height))) {
-                        rt->begin();
+                            static_cast<int>(winSize.width),
+                            static_cast<int>(winSize.height),
+                            ax::backend::PixelFormat::RGBA8,
+                            ax::backend::PixelFormat::D24S8)) {
+                        rt->beginWithClear(0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0);
                         scene->visit();
                         rt->end();
                         rt->saveToFile(shotName, ax::Image::Format::PNG);

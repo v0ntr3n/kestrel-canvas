@@ -77,6 +77,10 @@ public:
     // Builds a CCNode hierarchy from an already-parsed CSSceneRoot.
     static cocos2d::CCNode* CreateSceneFromPbRoot(const CSSceneRoot& root,
                                                   const std::string& baseDir);
+
+    // Re-binds cached CocoStudio GUI animations onto a cloned root Widget tree.
+    static void RebindClonedGuiAnimations(const cocos2d::ui::Widget* srcRoot,
+                                          cocos2d::ui::Widget* dstRoot);
 };
 
 } // namespace assets

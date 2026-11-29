@@ -528,7 +528,11 @@ void ZYWebViewWin32::rebuildInSceneOverlay(const std::vector<NoticeTextBlock>& b
     container->setAnchorPoint(ax::Vec2::ZERO);
     container->setPosition(ax::Vec2(boxX, boxY));
     container->setContentSize(ax::Vec2(boxW, boxH));
+    container->setClippingType(ax::ui::Layout::ClippingType::SCISSOR);
     container->setClippingEnabled(true);
+    container->setOnExitCallback([this]() {
+        m_visible.store(false, std::memory_order_release);
+    });
     if (m_showBg) {
         container->setBackGroundColorType(ax::ui::Layout::BackGroundColorType::SOLID);
         container->setBackGroundColor(ax::Color3B(28, 24, 20));
@@ -536,6 +540,7 @@ void ZYWebViewWin32::rebuildInSceneOverlay(const std::vector<NoticeTextBlock>& b
     }
 
     auto* scrollView = ax::ui::ScrollView::create();
+    scrollView->setClippingType(ax::ui::Layout::ClippingType::SCISSOR);
     scrollView->setDirection(ax::ui::ScrollView::Direction::VERTICAL);
     scrollView->setAnchorPoint(ax::Vec2::ZERO);
     scrollView->setPosition(ax::Vec2::ZERO);
@@ -589,6 +594,11 @@ void ZYWebViewWin32::rebuildInSceneOverlay(const std::vector<NoticeTextBlock>& b
     if (auto* mouseListener = ax::EventListenerMouse::create()) {
         mouseListener->onMouseScroll = [scrollView](ax::EventMouse* event) -> bool {
             if (!event || !scrollView->isVisible()) return false;
+            const ax::Vec2 localPt = scrollView->convertToNodeSpace(event->getLocationInView());
+            const ax::Vec2 sz      = scrollView->getContentSize();
+            if (localPt.x < 0.0f || localPt.y < 0.0f || localPt.x > sz.width || localPt.y > sz.height) {
+                return false;
+            }
             auto* inner = scrollView->getInnerContainer();
             if (!inner) return false;
             const float viewH = scrollView->getContentSize().height;

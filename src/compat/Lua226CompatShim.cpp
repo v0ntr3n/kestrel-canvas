@@ -147,8 +147,9 @@ do
   _seq(_G, 0, "kCCTextAlignmentLeft kCCTextAlignmentCenter kCCTextAlignmentRight")
   _seq(_G, 0, "kCCVerticalTextAlignmentTop kCCVerticalTextAlignmentCenter kCCVerticalTextAlignmentBottom")
   _seq(_G, 0, "kCCNodeOnEnter kCCNodeOnExit kCCNodeOnEnterTransitionDidFinish kCCNodeOnExitTransitionDidStart kCCNodeOnCleanup")
-  _seq(_G, 0, "GL_ZERO GL_ONE")
-  _seq(_G, 0x0300, "GL_SRC_COLOR GL_ONE_MINUS_SRC_COLOR GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA GL_DST_ALPHA GL_ONE_MINUS_DST_ALPHA GL_DST_COLOR GL_ONE_MINUS_DST_COLOR")
+  _seq(_G, 0, "GL_ZERO GL_ONE GL_SRC_COLOR GL_ONE_MINUS_SRC_COLOR GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA GL_DST_ALPHA GL_ONE_MINUS_DST_ALPHA GL_DST_COLOR GL_ONE_MINUS_DST_COLOR")
+  _seq(_G, 0, "kEditBoxInputModeAny kEditBoxInputModeEmailAddr kEditBoxInputModeNumeric kEditBoxInputModePhoneNumber kEditBoxInputModeUrl kEditBoxInputModeDecimal kEditBoxInputModeSingleLine")
+  kCCScrollViewDirectionNone, kCCScrollViewDirectionHorizontal, kCCScrollViewDirectionVertical, kCCScrollViewDirectionBoth = -1, 0, 1, 2
   _seq(_G, 0, "LAYOUT_COLOR_NONE LAYOUT_COLOR_SOLID LAYOUT_COLOR_GRADIENT")
   _seq(_G, 0, "LAYOUT_ABSOLUTE LAYOUT_LINEAR_VERTICAL LAYOUT_LINEAR_HORIZONTAL LAYOUT_RELATIVE")
   _seq(_G, -1, "BRIGHT_NONE BRIGHT_NORMAL BRIGHT_HIGHLIGHT")
@@ -162,15 +163,17 @@ do
   _seq(_G, 0, "LISTVIEW_GRAVITY_LEFT LISTVIEW_GRAVITY_RIGHT LISTVIEW_GRAVITY_CENTER_HORIZONTAL LISTVIEW_GRAVITY_TOP LISTVIEW_GRAVITY_BOTTOM LISTVIEW_GRAVITY_CENTER_VERTICAL")
   _seq(_G, 0, "TEXTFIELD_EVENT_ATTACH_WITH_IME TEXTFIELD_EVENT_DETACH_WITH_IME TEXTFIELD_EVENT_INSERT_TEXT TEXTFIELD_EVENT_DELETE_BACKWARD")
 
-  kCCTexture2DPixelFormat_RGBA8888, kCCTexture2DPixelFormat_RGB888 = 2, 3
-  kCCTexture2DPixelFormat_RGB565,   kCCTexture2DPixelFormat_A8     = 4, 5
-  kCCTexture2DPixelFormat_RGBA4444, kCCTexture2DPixelFormat_RGB5A1 = 7, 8
+  kCCTexture2DPixelFormat_RGBA8888, kCCTexture2DPixelFormat_RGB888 = 26, 25
+  kCCTexture2DPixelFormat_RGB565,   kCCTexture2DPixelFormat_A8     = 29, 23
+  kCCTexture2DPixelFormat_RGBA4444, kCCTexture2DPixelFormat_RGB5A1 = 30, 31
+  kCCTexture2DPixelFormat_Default = 26
   kCCMenuHandlerPriority = -128
 
   tolua = tolua or {}
   local _orig_tolua_cast, _orig_tolua_isnull = tolua.cast, tolua.isnull
   local _toluaTypeMap = {
-    CCNodeRGBA = "ax.Node", CCLayerRGBA = "ax.Layer", CCTMXTiledMap = "ax.TMXTiledMap",
+    CCNodeRGBA = "ax.Node", CCLayerRGBA = "ax.Layer", CCTMXTiledMap = "ax.FastTMXTiledMap",
+    CCComRender = "ccs.ComRender", ComRender = "ccs.ComRender",
     CCLabelTTF = "ax.Label", CCLabelBMFont = "ax.Label",
     CCScale9Sprite = "axui.Scale9Sprite", Scale9Sprite = "axui.Scale9Sprite",
     CCEditBox = "axui.EditBox", EditBox = "axui.EditBox",
@@ -211,7 +214,7 @@ do
     _G["CC" .. n] = ax[n]
   end
 
-  CCNodeRGBA, CCLayerRGBA, CCTMXTiledMap = ax.Node, ax.Layer, ax.TMXTiledMap
+  CCNodeRGBA, CCLayerRGBA, CCTMXTiledMap = ax.Node, ax.Layer, (ax.FastTMXTiledMap or ax.TMXTiledMap)
   CCLabelTTF, CCCallFuncN = ax.Label, ax.CallFunc
   CCScale9Sprite, CCEditBox = axui.Scale9Sprite, axui.EditBox
 
@@ -238,12 +241,10 @@ do
 )LUA",
     R"LUA(
   local _orig_tolua_type = tolua.rawtype or tolua.type
-  local _luaReg = (type(debug) == "table" and type(debug.getregistry) == "function") and debug.getregistry() or nil
   local function _safeOrigCast(u, t)
     if type(t) ~= "string" or t == "" or t:sub(1, 1) == "<" then return nil end
-    if _luaReg and type(_luaReg[t]) ~= "table" then return nil end
-    local c = _orig_tolua_cast(u, t)
-    return (type(c) == "userdata") and c or nil
+    local ok, c = pcall(_orig_tolua_cast, u, t)
+    return (ok and type(c) == "userdata") and c or nil
   end
   tolua.isnull = function(obj)
     if obj == nil then return true end
@@ -507,6 +508,13 @@ do
       if self.getCachedTextureInfo then print(self:getCachedTextureInfo()) end
     end)
     _defCls(ax.TextureCache, "textureForKey", ax.TextureCache.getTextureForKey)
+    _defCls(ax.TextureCache, "addUIImage", ax.TextureCache.addImage)
+    local _tcOk, _tcInst = pcall(function() return ax.Director:getInstance():getTextureCache() end)
+    local _tcMt = _tcOk and _tcInst and getmetatable(_tcInst) or nil
+    if type(_tcMt) == "table" then
+      if rawget(_tcMt, "textureForKey") == nil and _tcInst.getTextureForKey then rawset(_tcMt, "textureForKey", _tcInst.getTextureForKey) end
+      if rawget(_tcMt, "addUIImage") == nil and _tcInst.addImage then rawset(_tcMt, "addUIImage", _tcInst.addImage) end
+    end
   end
 
   local function _bindSingleton(cls, sharedFn, purgeFn, aliasDst, aliasSrc)
@@ -561,7 +569,8 @@ do
   local function _applyCompatShader(self, _vsh, fsh)
     if not self then return self end
     local fsrc = tostring(fsh or "")
-    local isGray = (fsrc:find("0.299", 1, true) ~= nil) or (fsrc:find("0.189", 1, true) ~= nil) or (fsrc == "GRAY")
+    local isGray = (fsrc:find("0.2126", 1, true) ~= nil) or (fsrc:find("0.7152", 1, true) ~= nil)
+                or (fsrc:find("0.299", 1, true) ~= nil) or (fsrc:find("0.189", 1, true) ~= nil) or (fsrc == "GRAY")
     local tgt = (type(self.getVirtualRenderer) == "function" and self:getVirtualRenderer()) or self
     if type(tgt.setState) == "function" then
       pcall(tgt.setState, tgt, isGray and 1 or 0)
@@ -579,6 +588,7 @@ do
     _defCls(ax.Node, "removeAllChildrenWithCleanup", function(self) return self:removeAllChildren() end)
     _defCls(ax.Node, "pauseSchedulerAndActions",     ax.Node.pause)
     _defCls(ax.Node, "resumeSchedulerAndActions",    ax.Node.resume)
+    _defCls(ax.Node, "ignoreAnchorPointForPosition", ax.Node.setIgnoreAnchorPointForPosition or function() end)
     _defCls(ax.Node, "setShaderWithVertexShaderByteArray", _applyCompatShader)
     if ax.Object then
       _defCls(ax.Object, "setShaderWithVertexShaderByteArray", _applyCompatShader)
@@ -656,29 +666,29 @@ do
 
     kCCTouchesAllAtOnce = kCCTouchesAllAtOnce or 0
     kCCTouchesOneByOne  = kCCTouchesOneByOne or 1
-    _defCls(ax.Layer, "setTouchEnabled", function(self, en) _st(self).enabled = en and true or false; _rebuild(self) end)
-    _defCls(ax.Layer, "isTouchEnabled",  function(self) return _st(self).enabled end)
-    _defCls(ax.Layer, "setTouchMode",    function(self, m)
-      local s = _st(self); s.mode = tonumber(m) or 1
-      local wantMulti = (s.mode == 0)
-      if s.isMulti ~= wantMulti then s.isMulti = wantMulti; _rebuild(self) end
-    end)
-    _defCls(ax.Layer, "getTouchMode",    function(self) return _st(self).mode or 1 end)
-    _defCls(ax.Layer, "setSwallowsTouches", function(self, b) _st(self).swallows = b and true or false; _rebuild(self) end)
-    _defCls(ax.Layer, "isSwallowsTouches",  function(self) return _st(self).swallows end)
-    _defCls(ax.Layer, "setTouchPriority", function(self, p) _st(self).priority = tonumber(p) or 0 end)
-    _defCls(ax.Layer, "getTouchPriority", function(self) return _st(self).priority end)
-    _defCls(ax.Layer, "registerScriptTouchHandler", function(self, fn, isMulti, prio, swallows)
-      local s = _st(self)
-      s.handler, s.isMulti, s.priority, s.swallows = fn, isMulti and true or false, tonumber(prio) or s.priority, swallows and true or false
-      s.mode = s.isMulti and 0 or 1
-      _rebuild(self)
-    end)
-    _defCls(ax.Layer, "unregisterScriptTouchHandler", function(self) _st(self).handler = nil; _rebuild(self) end)
-    _defCls(ax.Layer, "setKeypadEnabled", function(self, en) _st(self).keypad = en and true or false end)
-    _defCls(ax.Layer, "isKeypadEnabled",  function(self) return _st(self).keypad or false end)
-    _defCls(ax.Layer, "registerScriptKeypadHandler", function(self, fn) _st(self).keypadHandler = fn end)
-    _defCls(ax.Layer, "unregisterScriptKeypadHandler", function(self) _st(self).keypadHandler = nil end)
+    for _, _lcls in ipairs({ ax.Layer, ax.LayerColor, ax.LayerGradient }) do
+      if _lcls then
+        _defCls(_lcls, "setTouchEnabled", function(self, en) _st(self).enabled = en and true or false; _rebuild(self) end)
+        _defCls(_lcls, "isTouchEnabled",  function(self) return _st(self).enabled end)
+        _defCls(_lcls, "setTouchMode",    function(self, m)
+          local s = _st(self); s.mode = tonumber(m) or 1
+          local wantMulti = (s.mode == 0)
+          if s.isMulti ~= wantMulti then s.isMulti = wantMulti; _rebuild(self) end
+        end)
+        _defCls(_lcls, "getTouchMode",    function(self) return _st(self).mode or 1 end)
+        _defCls(_lcls, "setSwallowsTouches", function(self, b) _st(self).swallows = b and true or false; _rebuild(self) end)
+        _defCls(_lcls, "isSwallowsTouches",  function(self) return _st(self).swallows end)
+        _defCls(_lcls, "setTouchPriority", function(self, p) _st(self).priority = tonumber(p) or 0 end)
+        _defCls(_lcls, "getTouchPriority", function(self) return _st(self).priority end)
+        _defCls(_lcls, "registerScriptTouchHandler", function(self, fn, isMulti, prio, swallows)
+          local s = _st(self)
+          s.handler, s.isMulti, s.priority, s.swallows = fn, isMulti and true or false, tonumber(prio) or s.priority, swallows and true or false
+          s.mode = s.isMulti and 0 or 1
+          _rebuild(self)
+        end)
+        _defCls(_lcls, "unregisterScriptTouchHandler", function(self) _st(self).handler = nil; _rebuild(self) end)
+      end
+    end
   end
 )LUA",
     R"LUA(
@@ -797,7 +807,54 @@ do
     _defCls(axui.TextAtlas, "getStringValue", axui.TextAtlas.getString)
   end
   if axui.CheckBox then
+    _defCls(axui.CheckBox, "setSelectedState", axui.CheckBox.setSelected)
+    _defCls(axui.CheckBox, "getSelectedState", axui.CheckBox.isSelected)
     _setCls(axui.CheckBox, "addEventListenerCheckBox", _wrapTargetCb(axui.CheckBox.addEventListener or axui.CheckBox.addEventListenerCheckBox))
+  end
+  if ax.Sprite then
+    _defCls(ax.Sprite, "setFlipX", ax.Sprite.setFlippedX)
+    _defCls(ax.Sprite, "setFlipY", ax.Sprite.setFlippedY)
+    _defCls(ax.Sprite, "isFlipX",  ax.Sprite.isFlippedX)
+    _defCls(ax.Sprite, "isFlipY",  ax.Sprite.isFlippedY)
+  end
+  if axui.Widget then
+    _defCls(axui.Widget, "setFlipX", axui.Widget.setFlippedX)
+    _defCls(axui.Widget, "setFlipY", axui.Widget.setFlippedY)
+    _defCls(axui.Widget, "isFlipX",  axui.Widget.isFlippedX)
+    _defCls(axui.Widget, "isFlipY",  axui.Widget.isFlippedY)
+  end
+  if ax.Label and ax.Label.setDimensions then
+    local _origSetDims = ax.Label.setDimensions
+    _setCls(ax.Label, "setDimensions", function(self, a, b)
+      if type(a) == "table" then return _origSetDims(self, tonumber(a.width or a.x or a[1]) or 0, tonumber(a.height or a.y or a[2]) or 0) end
+      return _origSetDims(self, tonumber(a) or 0, tonumber(b) or 0)
+    end)
+  end
+  if ax.Scheduler and ax.Scheduler.unscheduleScriptEntry then
+    _defCls(ax.Scheduler, "unscheduleScriptFunc", ax.Scheduler.unscheduleScriptEntry)
+  end
+  if ax.Menu then
+    _defCls(ax.Menu, "setTouchPriority", function() end)
+    _defCls(ax.Menu, "createWithItem", function(cls, item) return item and cls:create(item) or cls:create() end)
+    _defCls(ax.Menu, "createWithArray", function(cls, arr)
+      local m = cls:create()
+      if m and type(arr) == "table" then
+        for i = 1, #arr do if arr[i] then m:addChild(arr[i]) end end
+      end
+      return m
+    end)
+  end
+  for _, _tmx in ipairs({ ax.FastTMXTiledMap, ax.TMXTiledMap }) do
+    if _tmx then
+      _defCls(_tmx, "layerNamed", _tmx.getLayer)
+      _defCls(_tmx, "objectGroupNamed", _tmx.getObjectGroup)
+    end
+  end
+  for _, _tmxl in ipairs({ ax.FastTMXLayer, ax.TMXLayer }) do
+    if _tmxl then
+      _defCls(_tmxl, "tileGIDAt", _tmxl.getTileGIDAt)
+      _defCls(_tmxl, "tileAt", _tmxl.getTileAt)
+    end
   end
 end
 )LUA",

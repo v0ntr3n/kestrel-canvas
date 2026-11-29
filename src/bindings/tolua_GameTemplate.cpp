@@ -599,7 +599,7 @@ TOLUA_API int tolua_GameTemplate_open(lua_State* tolua_S) {
     }
 
     // CConnection (all 7 methods)
-    tolua_cclass(tolua_S, "CConnection", "CConnection", "CCObject", nullptr);
+    tolua_cclass(tolua_S, "CConnection", "CConnection", "ax.Object", nullptr);
     tolua_beginmodule(tolua_S, "CConnection");
     tolua_function(tolua_S, "send", tolua_CConnection_send00);
     tolua_function(tolua_S, "connect", bindTolua<"CConnection", "connect", &CConnection::connect>);
@@ -611,7 +611,7 @@ TOLUA_API int tolua_GameTemplate_open(lua_State* tolua_S) {
     tolua_endmodule(tolua_S);
 
     // CNetwork (2 methods)
-    tolua_cclass(tolua_S, "CNetwork", "CNetwork", "CCObject", nullptr);
+    tolua_cclass(tolua_S, "CNetwork", "CNetwork", "ax.Object", nullptr);
     tolua_beginmodule(tolua_S, "CNetwork");
     tolua_function(tolua_S, "sharedNetwork", bindToluaObjRet<"CNetwork", "sharedNetwork", "CNetwork", &CNetwork::sharedNetwork>);
     tolua_function(tolua_S, "newConnection", bindToluaObjRet<"CNetwork", "newConnection", "CConnection", &CNetwork::newConnection>);

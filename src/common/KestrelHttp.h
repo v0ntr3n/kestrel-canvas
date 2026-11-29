@@ -5,7 +5,9 @@
 #include "common/KestrelUtf8.h"
 
 #include <array>
+#include <filesystem>
 #include <mutex>
+#include "common/KestrelUtf8.h"
 #include <string>
 #include <string_view>
 #include <utility>
@@ -158,7 +160,61 @@ inline size_t appendWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata
     }
     return total;
 }
+
+inline std::mutex& cookieShareMutex() {
+    static std::mutex s_mtx;
+    return s_mtx;
+}
+
+inline void curlShareLockCb(CURL*, curl_lock_data, curl_lock_access, void*) {
+    cookieShareMutex().lock();
+}
+
+inline void curlShareUnlockCb(CURL*, curl_lock_data, void*) {
+    cookieShareMutex().unlock();
+}
 } // namespace detail
+
+inline CURLSH* sharedCookieJarHandle() {
+    ensureCurlGlobalInit();
+    static CURLSH* s_share = []() -> CURLSH* {
+        CURLSH* sh = curl_share_init();
+        if (sh) {
+            curl_share_setopt(sh, CURLSHOPT_LOCKFUNC, &detail::curlShareLockCb);
+            curl_share_setopt(sh, CURLSHOPT_UNLOCKFUNC, &detail::curlShareUnlockCb);
+            curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);
+        }
+        return sh;
+    }();
+    return s_share;
+}
+
+inline void clearSharedCookies() {
+    ensureCurlGlobalInit();
+    if (CURL* c = curl_easy_init()) {
+        if (CURLSH* sh = sharedCookieJarHandle()) {
+            curl_easy_setopt(c, CURLOPT_SHARE, sh);
+        }
+        curl_easy_setopt(c, CURLOPT_COOKIELIST, "ALL");
+        curl_easy_cleanup(c);
+    }
+}
+
+inline void attachSharedCookieEngine(CURL* curl, const std::string& cookieJarPath = {}) {
+    if (!curl) return;
+    if (CURLSH* sh = sharedCookieJarHandle()) {
+        curl_easy_setopt(curl, CURLOPT_SHARE, sh);
+    }
+    if (!cookieJarPath.empty()) {
+        std::error_code ec;
+        const auto parent = gclient::utf8::utf8ToFsPath(cookieJarPath).parent_path();
+        if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, cookieJarPath.c_str());
+        curl_easy_setopt(curl, CURLOPT_COOKIEJAR, cookieJarPath.c_str());
+    } else {
+        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
+    }
+}
 
 inline SimpleHttpResponse performCurlRequest(
     const std::string& url,
@@ -182,10 +238,7 @@ inline SimpleHttpResponse performCurlRequest(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &res.body);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, &detail::appendWriteCb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &res.headers);
-    if (!cookieJarPath.empty()) {
-        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, cookieJarPath.c_str());
-        curl_easy_setopt(curl, CURLOPT_COOKIEJAR, cookieJarPath.c_str());
-    }
+    attachSharedCookieEngine(curl, cookieJarPath);
     if (postBody) {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postBody->data());

@@ -538,6 +538,62 @@ unsigned char* LoadAndDecryptFileData(const std::string& filePath,
 #endif
 }
 
+#if defined(GCLIENT_ENABLE_COCOS2DX) || !defined(GCLIENT_STANDALONE_BUILD)
+} // namespace assets
+} // namespace gclient
+
+#if defined(_WIN32)
+#include "platform/win32/FileUtils-win32.h"
+#elif defined(__linux__) && __has_include("platform/linux/FileUtils-linux.h")
+#include "platform/linux/FileUtils-linux.h"
+#endif
+
+namespace gclient {
+namespace assets {
+
+#if defined(_WIN32)
+using BtPlatformFileUtilsBase = ax::FileUtilsWin32;
+#elif defined(__linux__) && __has_include("platform/linux/FileUtils-linux.h")
+using BtPlatformFileUtilsBase = ax::FileUtilsLinux;
+#else
+using BtPlatformFileUtilsBase = ax::FileUtils;
+#endif
+
+namespace {
+class BtDecryptFileUtils final : public BtPlatformFileUtilsBase {
+public:
+    BtDecryptFileUtils() = default;
+    bool initAndAdoptFrom(const ax::FileUtils* prev) {
+        if (!BtPlatformFileUtilsBase::init()) return false;
+        if (prev) {
+            const auto prevPaths = prev->getOriginalSearchPaths();
+            const auto prevWrite = prev->getWritablePath();
+            if (!prevPaths.empty()) setSearchPaths(prevPaths);
+            if (!prevWrite.empty()) setWritablePath(prevWrite);
+        }
+        return true;
+    }
+
+    ax::FileUtils::Status getContents(std::string_view filename,
+                                      ax::ResizableBuffer* buffer) const override {
+        const auto st = BtPlatformFileUtilsBase::getContents(filename, buffer);
+        if (st == ax::FileUtils::Status::OK && buffer && buffer->buffer() != nullptr &&
+            buffer->size() >= 16u) {
+            auto* raw = static_cast<uint8_t*>(buffer->buffer());
+            size_t sz = buffer->size();
+            if (IsBtEncryptedBuffer(raw, sz)) {
+                const std::string fname(filename);
+                if (DecryptBuffer(raw, &sz, fname.c_str(), nullptr)) {
+                    buffer->resize(sz);
+                }
+            }
+        }
+        return st;
+    }
+};
+} // namespace
+#endif
+
 void InstallBtDecryptHook(cocos2d::CCFileUtils* fileUtils) {
     WarnIfKeysMissingOnce();
 #if defined(GCLIENT_ENABLE_COCOS2DX) || !defined(GCLIENT_STANDALONE_BUILD)
@@ -545,6 +601,16 @@ void InstallBtDecryptHook(cocos2d::CCFileUtils* fileUtils) {
     if (!fu) {
         LogMessage("ERROR",
                    "InstallBtDecryptHook called before CCFileUtils::sharedFileUtils() is ready");
+        return;
+    }
+    if (dynamic_cast<BtDecryptFileUtils*>(fu) != nullptr) {
+        return;
+    }
+    auto* delegate = new BtDecryptFileUtils();
+    if (delegate->initAndAdoptFrom(fu)) {
+        ax::FileUtils::setDelegate(delegate);
+    } else {
+        delete delegate;
     }
 #else
     (void)fileUtils;

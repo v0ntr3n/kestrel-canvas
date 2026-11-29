@@ -1184,10 +1184,7 @@ private:
                 curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCb);
                 curl_easy_setopt(curl, CURLOPT_HEADERDATA, &streamCtx);
 
-                if (!snap.cookieFile.empty()) {
-                    curl_easy_setopt(curl, CURLOPT_COOKIEFILE, snap.cookieFile.c_str());
-                    curl_easy_setopt(curl, CURLOPT_COOKIEJAR, snap.cookieFile.c_str());
-                }
+                gclient::http::attachSharedCookieEngine(curl, snap.cookieFile);
 
                 struct curl_slist* slist = nullptr;
                 for (const auto& h : snap.headers) slist = curl_slist_append(slist, h.c_str());
