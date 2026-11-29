@@ -116,6 +116,8 @@ private:
     bool runAssetValidation();
     void reconcileInitialWindowLifecycleState(ax::Director* director,
                                               ax::RenderViewImpl* renderView);
+    void stopNativeSubsystemsBeforeDirectorReset();
+    void drainLuaCachesBeforeEngineDestroy();
     void teardownSubsystems(LifecycleState terminalState);
 
     AppConfig                m_config;
@@ -124,6 +126,8 @@ private:
     std::vector<std::string> m_initialSearchPaths;
 
     std::atomic<LifecycleState> m_lifecycleState{LifecycleState::Uninitialized};
+    std::atomic<bool>           m_nativeSubsystemsStopped{false};
+    std::atomic<bool>           m_scriptEngineDestroyed{false};
     std::atomic<bool>           m_isInBackground{false};
     std::atomic<bool>           m_pendingForeground{false};
     std::atomic<bool>           m_pendingBackground{false};

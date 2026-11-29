@@ -494,6 +494,7 @@ if(GCLIENT_BUILD_TESTS)
             src/platform/AccountAuthProvider.cpp
             src/platform/BtPlatformWin32.cpp
             src/platform/tolua_Platform.cpp
+            src/ui/ZYWebViewWin32.cpp
             src/update/AtomicHotUpdater.cpp
             src/diagnostics/CrashAndTelemetry.cpp
         DEFINITIONS

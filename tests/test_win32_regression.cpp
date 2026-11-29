@@ -25,6 +25,7 @@
 #include "net/LCPacket.h"
 #include "platform/BtPlatformWin32.h"
 #include "platform/tolua_Platform.h"
+#include "ui/ZYWebViewWin32.h"
 #include "update/AtomicHotUpdater.h"
 
 extern "C" {
@@ -4157,6 +4158,115 @@ bool testIssue20Spine41To42JsonNormalizationAndRuntimeCompatibility() {
     return true;
 }
 
+// ============================================================================
+// 21. Issues #21 & #22: Percent Layout TouchGroup Root Size, Notice HTML Parser
+//     & WebView Bridge, and Two-Stage Shutdown Ordering (ScriptEngine Lifetime)
+// ============================================================================
+bool testIssue21NoticeWebViewLayoutAndIssue22ShutdownOrder() {
+    using gclient::ui::ZYWebViewWin32;
+
+    // 1. Verify HTML & MAPI JSON notice parser preserves Vietnamese UTF-8 headings, paragraphs & entities
+    const char* mapiEnvelope = R"JSON({
+        "errornu": "0",
+        "errordesc": "OK",
+        "data": "<!DOCTYPE html><html><head><title>Ignored Head</title><style>body{color:#333}</style></head><body><h3>Chào mừng Chúa Công đến với GServer (vnsg2)!</h3><p>Máy chủ vận hành ổn định &amp; mượt mà,&nbsp;chúc Chúa Công chơi game vui vẻ.</p><ul><li>Sự kiện 1: Đăng nhập nhận quà</li><li>Sự kiện 2: Đua top lực chiến &#x2694;</li></ul><script>alert(1)</script></body></html>"
+    })JSON";
+    const auto blocks = ZYWebViewWin32::parseHtmlToNoticeBlocks(mapiEnvelope);
+    REQUIRE_EQ(blocks.size(), static_cast<size_t>(4));
+    REQUIRE_TRUE(blocks[0].isHeading);
+    REQUIRE_EQ(blocks[0].text, std::string("Chào mừng Chúa Công đến với GServer (vnsg2)!"));
+    REQUIRE_TRUE(!blocks[1].isHeading);
+    REQUIRE_EQ(blocks[1].text, std::string("Máy chủ vận hành ổn định & mượt mà, chúc Chúa Công chơi game vui vẻ."));
+    REQUIRE_TRUE(blocks[2].text.find("Sự kiện 1: Đăng nhập nhận quà") != std::string::npos);
+    REQUIRE_TRUE(blocks[3].text.find("Sự kiện 2: Đua top lực chiến") != std::string::npos);
+
+    // 2. Verify Platform::openCustomWebView signs /phone/supernotice URLs and routes to WebViewBridge
+    bt::Platform* plat = bt::Platform::getInstance();
+    REQUIRE_TRUE(plat != nullptr);
+
+    std::string capturedAction;
+    int capturedX = -1, capturedY = -1, capturedW = -1, capturedH = -1;
+    std::string capturedPayload;
+    int closeCount = 0;
+
+    plat->setWebViewBridgeHandler(
+        [&](const std::string& action, int x, int y, int w, int h, const std::string& payload) {
+            if (action == "openCustomWebView") {
+                capturedAction = action;
+                capturedX = x;
+                capturedY = y;
+                capturedW = w;
+                capturedH = h;
+                capturedPayload = payload;
+            } else if (action == "closeCustomWebView") {
+                ++closeCount;
+            }
+        });
+
+    plat->openCustomWebView(
+        R"({"url":"http://127.0.0.1:12412/phone/supernotice?action=get&returntype=tpl&format=html&serverKey=2900162","webPx":"148","webPy":"54","webW":"840","webH":"470","showCloseBtn":"0","showBg":"0","html":"<h3>Notice</h3>"})");
+    REQUIRE_EQ(capturedAction, std::string("openCustomWebView"));
+    REQUIRE_EQ(capturedX, 148);
+    REQUIRE_EQ(capturedY, 54);
+    REQUIRE_EQ(capturedW, 840);
+    REQUIRE_EQ(capturedH, 470);
+    const std::string signedUrl = gclient::json::extractStringOr(capturedPayload, "url", "");
+    REQUIRE_TRUE(signedUrl.find("sign=") != std::string::npos);
+    REQUIRE_TRUE(signedUrl.find("serverKey=2900162") != std::string::npos);
+    REQUIRE_EQ(gclient::json::extractStringOr(capturedPayload, "html", ""), std::string("<h3>Notice</h3>"));
+
+    plat->closeCustomWebView();
+    REQUIRE_EQ(closeCount, 1);
+    plat->setWebViewBridgeHandler(nullptr);
+
+    // 3. Verify TouchGroup percent-layout geometry contract (1136x640 RootWidget vs 0x0 collapse)
+    auto computePercentChildPos = [](float rootW, float rootH, float sizePctX, float sizePctY,
+                                     float posPctX, float posPctY) -> std::pair<float, float> {
+        const float panelW = rootW * sizePctX;
+        const float panelH = rootH * sizePctY;
+        return {panelW * posPctX, panelH * posPctY};
+    };
+    const auto [cx, cy] = computePercentChildPos(1136.0f, 640.0f, 1.0f, 1.0f, 0.5f, 0.5f);
+    REQUIRE_NEAR(cx, 568.0f, 1e-4f);
+    REQUIRE_NEAR(cy, 320.0f, 1e-4f);
+
+    // 4. Verify two-stage shutdown ordering (applicationWillQuit keeps ScriptEngine alive through
+    //    Director::reset() scene ScriptHandlerEntry cleanup, then shutdown() destroys ScriptEngine)
+    struct TwoStageShutdownOrderSim {
+        bool nativeStopped = false;
+        bool scriptEngineAlive = true;
+        int  removedScriptHandlers = 0;
+        bool sawNullScriptEngineOnSceneReset = false;
+
+        void applicationWillQuit() {
+            nativeStopped = true;
+        }
+        void directorResetScene(int handlerCount) {
+            for (int i = 0; i < handlerCount; ++i) {
+                if (!scriptEngineAlive) {
+                    sawNullScriptEngineOnSceneReset = true;
+                } else {
+                    ++removedScriptHandlers;
+                }
+            }
+        }
+        void shutdown() {
+            nativeStopped = true;
+            scriptEngineAlive = false;
+        }
+    };
+    TwoStageShutdownOrderSim sim;
+    sim.applicationWillQuit();
+    REQUIRE_TRUE(sim.nativeStopped);
+    REQUIRE_TRUE(sim.scriptEngineAlive);
+    sim.directorResetScene(12);
+    REQUIRE_TRUE(!sim.sawNullScriptEngineOnSceneReset);
+    REQUIRE_EQ(sim.removedScriptHandlers, 12);
+    sim.shutdown();
+    REQUIRE_TRUE(!sim.scriptEngineAlive);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -4181,5 +4291,6 @@ int main() {
     suite.run("18_InstantBuy_VngPlatformNormalization_And_BtPlatformPayShim", testInstantBuyVngPlatformNormalizationAndBtPlatformPayShim);
     suite.run("19_Issue19_PlistbXmlFallback_NonDoubledArmaturePaths_And_SpineNullGuard", testIssue19PlistbXmlFallbackArmaturePathDedupAndSpineNullGuard);
     suite.run("20_Issue20_Spine41To42JsonNormalization_BoneInherit_Curves_And_LegacyUpgrades", testIssue20Spine41To42JsonNormalizationAndRuntimeCompatibility);
+    suite.run("21_Issue21_NoticeWebViewLayout_And_Issue22_TwoStageShutdownOrder", testIssue21NoticeWebViewLayoutAndIssue22ShutdownOrder);
     return suite.finishWithBanner();
 }

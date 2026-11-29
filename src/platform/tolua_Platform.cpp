@@ -477,6 +477,7 @@ const luaL_Reg kPlatformMethods[] = {
     {"issueDJOrders",                 bindFlexSingleton<&bt::Platform::getInstance, &bt::Platform::issueDJOrders>},
     {"getForceFix",                   bindPlatformJson<&bt::Platform::getForceFix>},
     {"signUrl",                       lua_Platform_signUrl_dispatch},
+    {"compleUrl",                     bindFlexSingleton<&bt::Platform::getInstance, &bt::Platform::compleUrl>},
     {"setMainScreenBrightness",       lua_Platform_setMainScreenBrightness},
     {"getMainScreenBrightness",       bindFlexSingleton<&bt::Platform::getInstance, &bt::Platform::getMainScreenBrightness>},
     {"searchHandleUrl",               bindFlexSingleton<&bt::Platform::getInstance, &bt::Platform::searchHandleUrl>},

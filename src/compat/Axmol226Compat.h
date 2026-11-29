@@ -333,6 +333,8 @@ public:
     }
 
     bool init() override;
+    void onEnter() override;
+    void setContentSize(const ax::Vec2& contentSize) override;
     void addWidget(ax::ui::Widget* widget);
     void removeWidget(ax::ui::Widget* widget);
     ax::ui::Widget* getWidgetByTag(int tag);

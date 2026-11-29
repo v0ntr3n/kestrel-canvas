@@ -17,6 +17,7 @@ extern char** environ;
 #endif
 
 #include "AppDelegate.h"
+#include "common/KestrelJson.h"
 
 #include "CCLuaEngine.h"
 #include "SimpleAudioEngine.h"
@@ -413,6 +414,7 @@ public:
         }
 
         if (bt::Platform* platform = bt::Platform::getInstance()) platform->tickLoop();
+        if (auto* webView = gclient::ui::ZYWebViewWin32::getInstance()) webView->pollMainThread();
         if (gclient::net::CNetwork* network = gclient::net::CNetwork::sharedNetwork()) network->update(dt);
         diagnostics::CrashAndTelemetry::recordFrame(dt);
 
@@ -520,7 +522,19 @@ void AppDelegate::initGfxContextAttrs() {
 }
 
 void AppDelegate::applicationWillQuit() {
-    shutdown();
+    // IMPORTANT (Issue #22): On Win32 window close, Application::run() calls:
+    //   1) director->end()      -> AppDelegate::applicationWillQuit()
+    //   2) director->mainLoop() -> Director::cleanupDirector() -> Director::reset()
+    // Director::reset() releases _runningScene, Scheduler entries, and EventListeners whose
+    // ~ScriptHandlerEntry() / Node::~Node() invoke:
+    //   ScriptEngineManager::getInstance()->getScriptEngine()->removeScriptHandler(_handler)
+    // without null-checking getScriptEngine(). Keep ScriptEngineManager alive here until
+    // AppDelegate::shutdown() runs after Application::run() completes.
+    const LifecycleState cur = m_lifecycleState.load(std::memory_order_acquire);
+    if (cur == LifecycleState::Ready || cur == LifecycleState::Initializing) {
+        m_lifecycleState.store(LifecycleState::ShuttingDown, std::memory_order_release);
+    }
+    stopNativeSubsystemsBeforeDirectorReset();
 }
 
 void AppDelegate::restartGame() {
@@ -702,16 +716,10 @@ void AppDelegate::shutdown() {
     teardownSubsystems(LifecycleState::Terminated);
 }
 
-void AppDelegate::teardownSubsystems(LifecycleState terminalState) {
-    const LifecycleState cur = m_lifecycleState.load(std::memory_order_acquire);
-    if (cur == LifecycleState::Terminated || cur == LifecycleState::ShuttingDown ||
-        cur == LifecycleState::Failed || cur == LifecycleState::Uninitialized) {
-        if (terminalState == LifecycleState::Terminated || cur == LifecycleState::Uninitialized) {
-            m_lifecycleState.store(terminalState, std::memory_order_release);
-        }
+void AppDelegate::stopNativeSubsystemsBeforeDirectorReset() {
+    if (m_nativeSubsystemsStopped.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    m_lifecycleState.store(LifecycleState::ShuttingDown, std::memory_order_release);
     m_pendingSoftRestart.store(false, std::memory_order_release);
 
 #ifdef _WIN32
@@ -725,6 +733,8 @@ void AppDelegate::teardownSubsystems(LifecycleState terminalState) {
 
     if (bt::Platform* platform = bt::Platform::getInstance()) {
         platform->setWebViewBridgeHandler(nullptr);
+        platform->setCallbackHandler(nullptr);
+        platform->setSyncCallbackHandler(nullptr);
         platform->setLogHandler(nullptr);
     }
 
@@ -732,9 +742,78 @@ void AppDelegate::teardownSubsystems(LifecycleState terminalState) {
     gclient::net::CNetwork::destroySharedNetwork();
     if (auto* cfgMgr = CConfigurationManager::sharedConfigurationManager(false)) cfgMgr->closeAllDbs();
 
-    clearTelemetryLuaStateBeforeTeardown();
-    ax::ScriptEngineManager::destroyInstance();
-    CocosDenshion::SimpleAudioEngine::end();
+    if (auto* audio = CocosDenshion::SimpleAudioEngine::sharedEngine()) {
+        audio->stopAllEffects();
+        audio->stopBackgroundMusic(true);
+    }
+}
+
+void AppDelegate::drainLuaCachesBeforeEngineDestroy() {
+    auto* mgr = ax::ScriptEngineManager::getInstance();
+    if (!mgr || !mgr->getScriptEngine()) return;
+
+    if (auto* engine = ax::LuaEngine::getInstance()) {
+        if (auto* stack = engine->getLuaStack()) {
+            if (lua_State* L = stack->getLuaState()) {
+                static constexpr const char* kPreTeardownLuaCleanup = R"LUA(
+                    do
+                      if type(package) == "table" and type(package.loaded) == "table" then
+                        local jcache = package.loaded["ui.JsonUiCache"] or package.loaded["scripts.ui.JsonUiCache"]
+                        if type(jcache) == "table" and type(jcache.ins) == "function" then
+                          local ok, inst = pcall(jcache.ins, jcache)
+                          if ok and type(inst) == "table" and type(inst.clearAll) == "function" then
+                            pcall(inst.clearAll, inst)
+                          end
+                        end
+                      end
+                      if CCNotificationCenter and type(CCNotificationCenter.sharedNotificationCenter) == "function" then
+                        pcall(function()
+                          CCNotificationCenter:sharedNotificationCenter():purgeNotificationCenter()
+                        end)
+                      end
+                    end
+                )LUA";
+                if (luaL_dostring(L, kPreTeardownLuaCleanup) != 0) {
+                    lua_pop(L, 1);
+                }
+                lua_gc(L, LUA_GCCOLLECT, 0);
+                lua_settop(L, 0);
+            }
+        }
+    }
+
+    if (!m_config.headlessServer && !m_config.validateAssetsOnly) {
+        if (auto* poolMgr = ax::PoolManager::getInstance()) {
+            if (auto* pool = poolMgr->getCurrentPool()) {
+                pool->clear();
+            }
+        }
+    }
+}
+
+void AppDelegate::teardownSubsystems(LifecycleState terminalState) {
+    const LifecycleState cur = m_lifecycleState.load(std::memory_order_acquire);
+    if (cur == LifecycleState::Uninitialized) {
+        m_lifecycleState.store(terminalState, std::memory_order_release);
+        return;
+    }
+    if ((cur == LifecycleState::Terminated || cur == LifecycleState::Failed) &&
+        m_scriptEngineDestroyed.load(std::memory_order_acquire)) {
+        if (terminalState == LifecycleState::Terminated) {
+            m_lifecycleState.store(terminalState, std::memory_order_release);
+        }
+        return;
+    }
+
+    m_lifecycleState.store(LifecycleState::ShuttingDown, std::memory_order_release);
+    stopNativeSubsystemsBeforeDirectorReset();
+
+    if (!m_scriptEngineDestroyed.exchange(true, std::memory_order_acq_rel)) {
+        drainLuaCachesBeforeEngineDestroy();
+        clearTelemetryLuaStateBeforeTeardown();
+        ax::ScriptEngineManager::destroyInstance();
+        CocosDenshion::SimpleAudioEngine::end();
+    }
 
     m_lifecycleState.store(terminalState, std::memory_order_release);
 }
@@ -1500,6 +1579,29 @@ bool AppDelegate::applicationDidFinishLaunching() {
 
     lua_State* L = engine->getLuaStack()->getLuaState();
     diagnostics::CrashAndTelemetry::installLuaHooks(L);
+    if (bt::Platform* platform = bt::Platform::getInstance()) {
+        platform->setWebViewBridgeHandler(
+            [](const std::string& action, int x, int y, int width, int height, const std::string& payload) {
+                auto* wv = gclient::ui::ZYWebViewWin32::getInstance();
+                if (!wv) return;
+                if (action == "openCustomWebView") {
+                    const std::string url          = gclient::json::extractStringOr(payload, "url", payload);
+                    const bool        showBg       = (gclient::json::extractStringOr(payload, "showBg", "0") == "1");
+                    const bool        showCloseBtn = (gclient::json::extractStringOr(payload, "showCloseBtn", "0") == "1");
+                    const std::string html         = gclient::json::extractStringOr(payload, "html", "");
+                    wv->openCustomWebView(x, y, width, height, url, showBg, showCloseBtn, html);
+                } else if (action == "closeCustomWebView" || action == "removeWebView") {
+                    wv->removeWebView();
+                } else if (action == "displayWebView") {
+                    wv->displayWebView(x, y, width, height);
+                } else if (action == "updateURL") {
+                    wv->updateURL(payload);
+                } else if (action == "setHtml") {
+                    wv->setHtmlContent(payload);
+                }
+            });
+    }
+
     registerLuaBindings(L);
     scheduleNativeLoops();
 

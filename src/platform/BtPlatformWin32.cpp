@@ -828,9 +828,15 @@ bool Platform::isLogined() const {
 }
 
 std::string Platform::getHost() const {
+    const std::string envMapi = firstNonEmptyEnv({"KESTREL_MAPI_URL", "COBALT_MAPI_URL", "GCLIENT_MAPI_URL"});
     std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const char* key = isDebugEnv_ ? "host_debug" : "host";
     if (!gameConfig_.hasKey(key)) {
+        if (!envMapi.empty()) {
+            std::string trimmed = trimCopy(envMapi);
+            while (!trimmed.empty() && trimmed.back() == '/') trimmed.pop_back();
+            return trimmed;
+        }
         log("release", std::string("error get ") + key + " from game_config");
         return "null";
     }
@@ -1183,9 +1189,57 @@ void Platform::pause()                                             { invokeCapab
 void Platform::onPressBack()                                       { invokeCapabilityShim("onPressBack"); }
 void Platform::shareWeixin(const std::string& jsonParams)          { invokeCapabilityShim("shareWeixin", jsonParams); }
 void Platform::playVideo(const std::string& videoPath)             { invokeCapabilityShim("playVideo", videoPath); }
-void Platform::openCustomWebView(const std::string& jsonParams)    { invokeCapabilityShim("openCustomWebView", jsonParams); }
-void Platform::closeCustomWebView()                                { invokeCapabilityShim("closeCustomWebView"); }
-void Platform::doCustomWebViewAction(const std::string& jsonParams){ invokeCapabilityShim("doCustomWebViewAction", jsonParams); }
+void Platform::openCustomWebView(const std::string& jsonParams) {
+    const auto kv = parseFlatJsonObject(jsonParams);
+    auto parseCoord = [&](const char* key, int fallback) -> int {
+        auto it = kv.find(key);
+        if (it == kv.end() || it->second.empty()) return fallback;
+        char* endp = nullptr;
+        const double v = std::strtod(it->second.c_str(), &endp);
+        if (!endp || endp == it->second.c_str() || !std::isfinite(v)) return fallback;
+        return static_cast<int>(std::lround(v));
+    };
+
+    const int x = parseCoord("webPx", 0);
+    const int y = parseCoord("webPy", 0);
+    const int w = parseCoord("webW", 0);
+    const int h = parseCoord("webH", 0);
+
+    std::string url;
+    if (auto it = kv.find("url"); it != kv.end()) url = it->second;
+    if (!url.empty() && url.find("/phone/") != std::string::npos && url.find("sign=") == std::string::npos) {
+        url = compleUrl(url);
+    }
+
+    const std::string showBg       = (kv.count("showBg") && kv.at("showBg") == "1") ? "1" : "0";
+    const std::string showCloseBtn = (kv.count("showCloseBtn") && kv.at("showCloseBtn") == "1") ? "1" : "0";
+    const std::string inlineHtml   = kv.count("html") ? kv.at("html") : std::string{};
+
+    const std::string bridgePayload = gclient::json::JsonObjectBuilder()
+        .kv("url", url)
+        .kv("showBg", showBg)
+        .kv("showCloseBtn", showCloseBtn)
+        .kv("html", inlineHtml)
+        .finish();
+
+    log("release", "openCustomWebView (" + std::to_string(w) + "x" + std::to_string(h) +
+                   " at " + std::to_string(x) + "," + std::to_string(y) + "): " + url);
+    dispatchWebViewBridge("openCustomWebView", x, y, w, h, bridgePayload);
+}
+
+void Platform::closeCustomWebView() {
+    log("release", "closeCustomWebView");
+    dispatchWebViewBridge("closeCustomWebView", 0, 0, 0, 0, "");
+}
+
+void Platform::doCustomWebViewAction(const std::string& jsonParams) {
+    const auto kv = parseFlatJsonObject(jsonParams);
+    if (auto it = kv.find("html"); it != kv.end() && !it->second.empty()) {
+        dispatchWebViewBridge("setHtml", 0, 0, 0, 0, it->second);
+        return;
+    }
+    invokeCapabilityShim("doCustomWebViewAction", jsonParams);
+}
 void Platform::quit()                                              { invokeCapabilityShim("quit"); }
 void Platform::sendTracking(const std::string& ev, const std::string& j) { invokeCapabilityShim("sendTracking", ev + " " + j); }
 void Platform::retention(const std::string& jsonParams)            { invokeCapabilityShim("retention", jsonParams); }

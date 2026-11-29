@@ -430,6 +430,15 @@ void SyncPercentSizeAndPosition(cocos2d::ui::Widget* widget,
             opt.has_positionpercentx() ? opt.positionpercentx() : 0.0f,
             opt.has_positionpercenty() ? opt.positionpercenty() : 0.0f));
     }
+
+    if (onlyWhenPercentMode && (applySize || applyPos)) {
+        if (auto* parentWidget = dynamic_cast<cocos2d::ui::Widget*>(widget->getParent())) {
+            const auto pSize = parentWidget->getContentSize();
+            if (pSize.width > 0.0f && pSize.height > 0.0f) {
+                widget->updateSizeAndPosition(pSize);
+            }
+        }
+    }
 }
 
 void ApplyBaseWidgetOptions(cocos2d::ui::Widget* widget, const CSOptions& opt) {
@@ -465,9 +474,10 @@ void ApplyBaseWidgetOptions(cocos2d::ui::Widget* widget, const CSOptions& opt) {
     if (opt.has_flipy()) widget->setFlippedY(opt.flipy());
 
     if (opt.has_anchorpointx() || opt.has_anchorpointy()) {
+        const auto curAnchor = widget->getAnchorPoint();
         widget->setAnchorPoint(cocos2d::CCPoint(
-            opt.has_anchorpointx() ? opt.anchorpointx() : 0.5f,
-            opt.has_anchorpointy() ? opt.anchorpointy() : 0.5f));
+            opt.has_anchorpointx() ? opt.anchorpointx() : curAnchor.x,
+            opt.has_anchorpointy() ? opt.anchorpointy() : curAnchor.y));
     }
 
     if (opt.has_opacity()) widget->setOpacity(static_cast<GLubyte>(opt.opacity()));

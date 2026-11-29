@@ -111,13 +111,40 @@ CCDictionary* CCDictionary::createWithContentsOfFile(const char* fileName) {
 namespace ui {
 
 bool TouchGroup::init() {
-    if (!ax::Layer::init()) return false;
+    if (!ax::Node::initLayer()) return false;
     m_rootWidget = ax::ui::Widget::create();
     if (m_rootWidget) {
+        m_rootWidget->ignoreContentAdaptWithSize(false);
+        m_rootWidget->setAnchorPoint(ax::Vec2::ZERO);
+        m_rootWidget->setPosition(ax::Vec2::ZERO);
+        m_rootWidget->setContentSize(getContentSize());
         m_rootWidget->setTouchEnabled(false);
         addChild(m_rootWidget);
     }
     return true;
+}
+
+void TouchGroup::onEnter() {
+    const ax::Vec2 curSz = getContentSize();
+    if ((curSz.width <= 0.0f || curSz.height <= 0.0f) && ax::Director::getInstance()) {
+        const ax::Vec2 winSz = ax::Director::getInstance()->getWinSize();
+        if (winSz.width > 0.0f && winSz.height > 0.0f) {
+            setContentSize(winSz);
+        }
+    } else if (m_rootWidget) {
+        const ax::Vec2 rootSz = m_rootWidget->getContentSize();
+        if (rootSz.width <= 0.0f || rootSz.height <= 0.0f) {
+            m_rootWidget->setContentSize(curSz);
+        }
+    }
+    ax::Layer::onEnter();
+}
+
+void TouchGroup::setContentSize(const ax::Vec2& contentSize) {
+    ax::Layer::setContentSize(contentSize);
+    if (m_rootWidget) {
+        m_rootWidget->setContentSize(contentSize);
+    }
 }
 
 void TouchGroup::addWidget(ax::ui::Widget* widget) {
