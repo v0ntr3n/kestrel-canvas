@@ -478,6 +478,11 @@ bool testLua226CompatShimToluaIsClassAndSafeWidgetCast() {
         st.touch(btn, TOUCH_EVENT_ENDED)
         assert(clicked == 1, "Button 2-arg touch callback did not fire")
 
+        local rawObjUd = ax.Object:create()
+        assert(type(rawObjUd.setShaderWithVertexShaderByteArray) == "function",
+               "ax.Object root metatable missing setShaderWithVertexShaderByteArray fallback")
+        assert(rawObjUd:setShaderWithVertexShaderByteArray("vsh", "0.299") == rawObjUd)
+
         local sfc = CCSpriteFrameCache:sharedSpriteFrameCache()
         assert(sfc:spriteFrameByName("login_bg.png") == "frame:login_bg.png")
 

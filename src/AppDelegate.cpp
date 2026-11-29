@@ -955,7 +955,6 @@ void AppDelegate::registerLuaBindings(lua_State* L) {
     lua_module_register(L);
 
     gclient::compat::RegisterAxmol226CompatLuaBindings(L);
-    gclient::compat::InstallLua226CompatShim(L);
 
     tolua_extensions_ccb_open(L);
     tolua_GameTemplate_open(L);
@@ -1189,6 +1188,11 @@ void AppDelegate::registerLuaBindings(lua_State* L) {
     lua_pop(L, 1);
 
     installKestrelBootstrapTable(L);
+
+    // Install Lua 2.2.6 shim & external compat_axmol_runtime.lua AFTER all C++ tolua modules
+    // (BTUtil, GameTemplate, RichText, SpineLuaAnimation, AssetLoaderHooks, gclientLuaLoader)
+    // are registered so nothing clobbers tolua.cast and all native classes are live.
+    gclient::compat::InstallLua226CompatShim(L);
 }
 
 int AppDelegate::executeBootstrapScript(ax::LuaEngine* engine, const std::string& scriptPath) {

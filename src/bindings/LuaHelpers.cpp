@@ -873,10 +873,97 @@ int hook_Button_setTitleOffsetY(lua_State* L) {
     return 0;
 }
 
+const char* resolveCanonicalToluaTypeName(std::string_view rawName) noexcept {
+    struct TypeAlias {
+        std::string_view legacy;
+        const char*      canonical;
+    };
+    static constexpr TypeAlias kAliases[] = {
+        {"Widget", "axui.Widget"},
+        {"UIWidget", "axui.Widget"},
+        {"Layout", "axui.Layout"},
+        {"UILayout", "axui.Layout"},
+        {"Panel", "axui.Layout"},
+        {"UIPanel", "axui.Layout"},
+        {"Button", "axui.Button"},
+        {"UIButton", "axui.Button"},
+        {"TextButton", "axui.Button"},
+        {"CheckBox", "axui.CheckBox"},
+        {"UICheckBox", "axui.CheckBox"},
+        {"ImageView", "axui.ImageView"},
+        {"UIImageView", "axui.ImageView"},
+        {"LoadingBar", "axui.LoadingBar"},
+        {"UILoadingBar", "axui.LoadingBar"},
+        {"Slider", "axui.Slider"},
+        {"UISlider", "axui.Slider"},
+        {"TextField", "axui.TextField"},
+        {"UITextField", "axui.TextField"},
+        {"ScrollView", "axui.ScrollView"},
+        {"UIScrollView", "axui.ScrollView"},
+        {"DragPanel", "axui.ScrollView"},
+        {"ListView", "axui.ListView"},
+        {"UIListView", "axui.ListView"},
+        {"PageView", "axui.PageView"},
+        {"UIPageView", "axui.PageView"},
+        {"Label", "axui.Text"},
+        {"UILabel", "axui.Text"},
+        {"Text", "axui.Text"},
+        {"TextArea", "axui.Text"},
+        {"LabelAtlas", "axui.TextAtlas"},
+        {"UILabelAtlas", "axui.TextAtlas"},
+        {"TextAtlas", "axui.TextAtlas"},
+        {"LabelBMFont", "axui.TextBMFont"},
+        {"UILabelBMFont", "axui.TextBMFont"},
+        {"TextBMFont", "axui.TextBMFont"},
+        {"RichText", "axui.RichText"},
+        {"UIRichText", "axui.RichText"},
+        {"CCScale9Sprite", "axui.Scale9Sprite"},
+        {"Scale9Sprite", "axui.Scale9Sprite"},
+        {"CCEditBox", "axui.EditBox"},
+        {"EditBox", "axui.EditBox"},
+        {"CCLabelTTF", "ax.Label"},
+        {"CCLabelBMFont", "ax.Label"},
+        {"CCNode", "ax.Node"},
+        {"Node", "ax.Node"},
+        {"CCNodeRGBA", "ax.Node"},
+        {"CCLayer", "ax.Layer"},
+        {"Layer", "ax.Layer"},
+        {"CCLayerRGBA", "ax.Layer"},
+        {"CCLayerColor", "ax.LayerColor"},
+        {"CCLayerGradient", "ax.LayerGradient"},
+        {"CCScene", "ax.Scene"},
+        {"Scene", "ax.Scene"},
+        {"CCSprite", "ax.Sprite"},
+        {"Sprite", "ax.Sprite"},
+        {"CCSpriteBatchNode", "ax.SpriteBatchNode"},
+        {"SpriteBatchNode", "ax.SpriteBatchNode"},
+        {"CCProgressTimer", "ax.ProgressTimer"},
+        {"CCClippingNode", "ax.ClippingNode"},
+        {"CCTMXTiledMap", "ax.TMXTiledMap"},
+        {"CCParticleSystemQuad", "ax.ParticleSystemQuad"},
+        {"CCArmature", "ccs.Armature"},
+        {"Armature", "ccs.Armature"},
+        {"CCArmatureAnimation", "ccs.ArmatureAnimation"},
+        {"ArmatureAnimation", "ccs.ArmatureAnimation"},
+        {"CCBone", "ccs.Bone"},
+        {"Bone", "ccs.Bone"},
+        {"CCSkin", "ccs.Skin"},
+        {"Skin", "ccs.Skin"},
+        {"CCBatchNode", "ccs.BatchNode"},
+        {"BatchNode", "ccs.BatchNode"},
+        {"UILayer", "TouchGroup"},
+    };
+    for (const auto& entry : kAliases) {
+        if (entry.legacy == rawName) return entry.canonical;
+    }
+    return nullptr;
+}
+
 // Fixes Axmol tolua_bnd_cast stack bug (tolua_map.c:412 + tolua_push.c:25): when `target` has no
 // registered metatable in LUA_REGISTRYINDEX (e.g. Node::getDescription() -> "<Node | Tag = -1"),
 // `tolua_pushusertype_internal` returns without pushing anything and `tolua_bnd_cast` returns arg 2
-// (the typeName string!) instead of nil/userdata. Also enforces RTTI guards on Widget/SpriteBatchNode.
+// (the typeName string!) instead of userdata. Maps legacy Cocos2d-x 2.2.6 class names, enforces RTTI
+// guards on Widget/SpriteBatchNode, and preserves valid userdata when `target` is unknown.
 int hook_tolua_cast(lua_State* L) {
     if (lua_isnil(L, 1)) {
         lua_pushnil(L);
@@ -891,21 +978,42 @@ int hook_tolua_cast(lua_State* L) {
         lua_pushnil(L);
         return 1;
     }
-    const char* target = lua_tostring(L, 2);
-    if (!target || !*target || target[0] == '<') {
+    const char* rawTarget = lua_tostring(L, 2);
+    if (!rawTarget || !*rawTarget || rawTarget[0] == '<') {
         lua_pushvalue(L, 1);
         return 1;
     }
+
+    const char* mapped = resolveCanonicalToluaTypeName(rawTarget);
+    const char* target = mapped ? mapped : rawTarget;
+
     luaL_getmetatable(L, target);
     if (!lua_istable(L, -1)) {
         lua_pop(L, 1);
-        lua_pushnil(L);
-        return 1;
+        if (target != rawTarget) {
+            target = rawTarget;
+            luaL_getmetatable(L, target);
+            if (!lua_istable(L, -1)) {
+                lua_pop(L, 1);
+                lua_pushvalue(L, 1);
+                return 1;
+            }
+            lua_pop(L, 1);
+        } else {
+            lua_pushvalue(L, 1);
+            return 1;
+        }
+    } else {
+        lua_pop(L, 1);
     }
-    lua_pop(L, 1);
 
     const std::string_view tview(target);
-    if (tview == "axui.Widget") {
+    if (tview == "axui.Scale9Sprite") {
+        if (!dynamic_cast<ax::ui::Scale9Sprite*>(static_cast<ax::Object*>(ptr))) {
+            lua_pushvalue(L, 1);
+            return 1;
+        }
+    } else if (tview.starts_with("axui.")) {
         if (!dynamic_cast<ax::ui::Widget*>(static_cast<ax::Object*>(ptr))) {
             lua_pushvalue(L, 1);
             return 1;
@@ -921,7 +1029,7 @@ int hook_tolua_cast(lua_State* L) {
     tolua_pushusertype(L, ptr, target);
     if (lua_gettop(L) <= topBefore || !lua_isuserdata(L, -1)) {
         lua_settop(L, topBefore);
-        lua_pushnil(L);
+        lua_pushvalue(L, 1);
     }
     return 1;
 }
@@ -937,18 +1045,11 @@ int hook_Text_enableShadow(lua_State* L) {
     return 0;
 }
 
-int hook_Node_setShaderWithVertexShaderByteArray(lua_State* L) {
-    auto* node = lb::getAxObject<ax::Node>(L, 1);
-    if (!node) return 0;
-    const char* fsh = lua_tostring(L, 3);
-    const std::string_view fsrc(fsh ? fsh : "");
-    const bool isGray = (fsrc.find("0.299") != std::string_view::npos) ||
-                        (fsrc.find("0.189") != std::string_view::npos) ||
-                        (fsrc == "GRAY");
-
+void applyCompatShaderToNode(ax::Node* node, bool isGray, int depth = 0) {
+    if (!node || depth > 4) return;
     ax::Node* target = node;
     if (auto* w = dynamic_cast<ax::ui::Widget*>(node)) {
-        if (auto* vr = w->getVirtualRenderer()) target = vr;
+        if (auto* vr = w->getVirtualRenderer(); vr && vr != node) target = vr;
     }
 
     if (auto* s9 = dynamic_cast<ax::ui::Scale9Sprite*>(target)) {
@@ -956,9 +1057,37 @@ int hook_Node_setShaderWithVertexShaderByteArray(lua_State* L) {
     } else if (auto* sp = dynamic_cast<ax::Sprite*>(target)) {
         sp->setProgramState(isGray ? ax::backend::ProgramType::GRAY_SCALE
                                    : ax::backend::ProgramType::POSITION_TEXTURE_COLOR);
+    } else if (auto* bone = dynamic_cast<cocostudio::Bone*>(target)) {
+        if (auto* disp = bone->getDisplayRenderNode(); disp && disp != target) {
+            applyCompatShaderToNode(disp, isGray, depth + 1);
+        }
+    } else if (auto* arm = dynamic_cast<cocostudio::Armature*>(target)) {
+        for (const auto& kv : arm->getBoneDic()) {
+            if (kv.second) {
+                if (auto* disp = kv.second->getDisplayRenderNode(); disp && disp != target) {
+                    applyCompatShaderToNode(disp, isGray, depth + 1);
+                }
+            }
+        }
+    } else if (auto* skel = dynamic_cast<spine::SkeletonRenderer*>(target)) {
+        skel->setColor(isGray ? ax::Color3B(128, 128, 128) : ax::Color3B::WHITE);
     }
-    lua_pushvalue(L, 1);
-    return 1;
+}
+
+int hook_Node_setShaderWithVertexShaderByteArray(lua_State* L) {
+    if (auto* node = lb::getAxObject<ax::Node>(L, 1)) {
+        const char* fsh = lua_tostring(L, 3);
+        const std::string_view fsrc(fsh ? fsh : "");
+        const bool isGray = (fsrc.find("0.299") != std::string_view::npos) ||
+                            (fsrc.find("0.189") != std::string_view::npos) ||
+                            (fsrc == "GRAY");
+        applyCompatShaderToNode(node, isGray, 0);
+    }
+    if (lua_gettop(L) >= 1) {
+        lua_pushvalue(L, 1);
+        return 1;
+    }
+    return 0;
 }
 
 int hook_Node_getTextHeight(lua_State* L) {
@@ -1960,6 +2089,12 @@ void RegisterAssetLoaderHooks(lua_State* L) {
     wrapMetatableMethods(L, "ccs.ArmatureDataManager", kArmDataHooks);
     wrapMetatableMethods(L, "ccs.ArmatureAnimation", kArmAnimHooks);
     wrapMetatableMethods(L, "ax.Director", kDirectorHooks);
+    static constexpr luaL_Reg kRootShaderHooks[] = {
+        {"setShaderWithVertexShaderByteArray", hook_Node_setShaderWithVertexShaderByteArray},
+    };
+    for (const char* rootMt : {"tolua_commonclass", "ax.Object", "CCObject"}) {
+        wrapMetatableMethods(L, rootMt, kRootShaderHooks);
+    }
     wrapMetatableMethods(L, "ax.Node", kNodeHooks);
     wrapMetatableMethods(L, "ax.Sprite", kSpriteHooks);
     wrapMetatableMethods(L, "axui.Scale9Sprite", kScale9Hooks);
@@ -2015,4 +2150,5 @@ void RegisterAssetLoaderHooks(lua_State* L) {
 
     registerRichTextBindingsInternal(L);
     registerSpineBindings(L);
+    wrapMetatableMethods(L, "SpineLuaAnimation", kRootShaderHooks);
 }

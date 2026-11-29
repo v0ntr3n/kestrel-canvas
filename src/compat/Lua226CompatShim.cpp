@@ -577,6 +577,20 @@ do
     _defCls(ax.Node, "pauseSchedulerAndActions",     ax.Node.pause)
     _defCls(ax.Node, "resumeSchedulerAndActions",    ax.Node.resume)
     _defCls(ax.Node, "setShaderWithVertexShaderByteArray", _applyCompatShader)
+    if ax.Object then
+      _defCls(ax.Object, "setShaderWithVertexShaderByteArray", _applyCompatShader)
+    end
+    do
+      local _reg = (type(debug) == "table" and type(debug.getregistry) == "function") and debug.getregistry() or nil
+      if type(_reg) == "table" then
+        for _, _rk in ipairs({ "tolua_commonclass", "ax.Object", "CCObject" }) do
+          local _rmt = _reg[_rk]
+          if type(_rmt) == "table" and rawget(_rmt, "setShaderWithVertexShaderByteArray") == nil then
+            rawset(_rmt, "setShaderWithVertexShaderByteArray", _applyCompatShader)
+          end
+        end
+      end
+    end
     _defCls(ax.Node, "setSize", function(self, a, b) if b ~= nil then return self:setContentSize(a, b) end return self:setContentSize(a) end)
     _defCls(ax.Node, "getSize", function(self) return self:getContentSize() end)
   end
@@ -789,8 +803,8 @@ end
 static const char* const kExternalShimLoaderChunk = R"LUA(
 do
   local candidates = {
-    "compat_axmol_runtime.lua",
     "scripts/compat_axmol_runtime.lua",
+    "compat_axmol_runtime.lua",
     "bootstrap/compat_axmol_runtime.lua",
     "Resources/scripts/compat_axmol_runtime.lua",
     "lua_scripts/compat_axmol_runtime.lua",
@@ -826,8 +840,8 @@ end
 
 bool tryLoadHostRuntimeShim(lua_State* L) {
     static constexpr const char* kHostPaths[] = {
-        "compat_axmol_runtime.lua",
         "scripts/compat_axmol_runtime.lua",
+        "compat_axmol_runtime.lua",
         "bootstrap/compat_axmol_runtime.lua",
         "Resources/scripts/compat_axmol_runtime.lua",
         "lua_scripts/compat_axmol_runtime.lua",
