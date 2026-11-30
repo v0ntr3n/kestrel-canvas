@@ -420,9 +420,11 @@ void ApplyScale9CapAndSize(Scale9WidgetT* widget, const CSOptions& opt) {
     }
 }
 
-void SyncPercentSizeAndPosition(cocos2d::ui::Widget* widget,
-                                const CSOptions& opt,
-                                bool onlyWhenPercentMode) {
+void SyncPercentSizeAndPosition(
+    cocos2d::ui::Widget* widget,
+    const CSOptions& opt,
+    bool onlyWhenPercentMode,
+    const cocos2d::CCPoint& parentAnchorOffset = cocos2d::CCPointZero) {
     if (!widget) return;
     const bool applySize = onlyWhenPercentMode
                                ? (opt.has_sizetype() && opt.sizetype() == 1)
@@ -442,9 +444,11 @@ void SyncPercentSizeAndPosition(cocos2d::ui::Widget* widget,
                               ? (opt.has_positiontype() && opt.positiontype() == 1)
                               : (opt.has_positionpercentx() || opt.has_positionpercenty());
     if (applyPos) {
+        const float rawPctX = opt.has_positionpercentx() ? opt.positionpercentx() : 0.0f;
+        const float rawPctY = opt.has_positionpercenty() ? opt.positionpercenty() : 0.0f;
         widget->setPositionPercent(cocos2d::CCPoint(
-            opt.has_positionpercentx() ? opt.positionpercentx() : 0.0f,
-            opt.has_positionpercenty() ? opt.positionpercenty() : 0.0f));
+            rawPctX + (onlyWhenPercentMode ? parentAnchorOffset.x : 0.0f),
+            rawPctY + (onlyWhenPercentMode ? parentAnchorOffset.y : 0.0f)));
     }
 
     if (onlyWhenPercentMode && (applySize || applyPos)) {
@@ -586,6 +590,12 @@ void ApplyButtonOptions(cocos2d::ui::Button* button,
                        [&](const char* p, auto rt) { button->loadTextureDisabled(p, rt); });
 
     ApplyScale9CapAndSize(button, opt);
+    if (button->getContentSize().equals(cocos2d::CCSizeZero) &&
+        opt.has_normaldata() && !opt.normaldata().path().empty() &&
+        opt.has_width() && opt.has_height() && opt.width() > 0.0f && opt.height() > 0.0f) {
+        button->ignoreContentAdaptWithSize(false);
+        button->setContentSize(cocos2d::CCSize(opt.width(), opt.height()));
+    }
 
     if (opt.has_text()) button->setTitleText(opt.text());
     if (opt.has_fontname()) button->setTitleFontName(ResolveGuiFontName(opt.fontname(), baseDir).c_str());
@@ -622,6 +632,12 @@ void ApplyImageViewOptions(cocos2d::ui::ImageView* img,
     if (opt.has_scale9enable()) {
         img->setScale9Enabled(opt.scale9enable());
         ApplyScale9CapAndSize(img, opt);
+    }
+    if (img->getContentSize().equals(cocos2d::CCSizeZero) &&
+        opt.has_filenamedata() && !opt.filenamedata().path().empty() &&
+        opt.has_width() && opt.has_height() && opt.width() > 0.0f && opt.height() > 0.0f) {
+        img->ignoreContentAdaptWithSize(false);
+        img->setContentSize(cocos2d::CCSize(opt.width(), opt.height()));
     }
 }
 
@@ -1170,11 +1186,18 @@ void RegisterGuiAnimations(const CSAnimation& anim,
                 const int            frameId = pbFrame.frameid();
 
                 if (pbFrame.has_positionx() || pbFrame.has_positiony()) {
+                    ax::Vec2 parentMoveOffset = ax::Vec2::ZERO;
+                    if (targetWidget) {
+                        if (auto* parentW = dynamic_cast<ax::ui::Widget*>(targetWidget->getParent());
+                            parentW && dynamic_cast<ax::ui::Layout*>(parentW) == nullptr) {
+                            parentMoveOffset = parentW->getAnchorPointInPoints();
+                        }
+                    }
                     EmitActionFrame<cocostudio::ActionMoveFrame>(
                         actionNode, frameId, moveSlot, [&](auto* fr) {
                             fr->setPosition(ax::Vec2(
-                                pbFrame.has_positionx() ? pbFrame.positionx() : 0.0f,
-                                pbFrame.has_positiony() ? pbFrame.positiony() : 0.0f));
+                                (pbFrame.has_positionx() ? pbFrame.positionx() : 0.0f) + parentMoveOffset.x,
+                                (pbFrame.has_positiony() ? pbFrame.positiony() : 0.0f) + parentMoveOffset.y));
                         });
                 }
                 if (pbFrame.has_scalex() || pbFrame.has_scaley()) {
@@ -1587,9 +1610,16 @@ cocos2d::ui::Widget* PbGuiLoader::CreateWidgetFromPb(const CSWidget& pbWidget,
             break;
     }
 
+    const bool parentIsNonLayout = (dynamic_cast<cocos2d::ui::Layout*>(widget) == nullptr);
+    const cocos2d::CCSize  parentSize   = widget->getContentSize();
+    const cocos2d::CCPoint parentAnchor = widget->getAnchorPoint();
+    const cocos2d::CCPoint parentAnchorOffset(parentSize.width * parentAnchor.x,
+                                              parentSize.height * parentAnchor.y);
+
     for (int i = 0; i < pbWidget.children_size(); ++i) {
-        const CSWidget&      childPb = pbWidget.children(i);
-        cocos2d::ui::Widget* child   = CreateWidgetFromPb(childPb, baseDir);
+        const CSWidget&      childPb  = pbWidget.children(i);
+        const CSOptions&     childOpt = childPb.options();
+        cocos2d::ui::Widget* child    = CreateWidgetFromPb(childPb, baseDir);
         if (!child) continue;
 
         if (kind == GuiWidgetKind::PageView) {
@@ -1598,6 +1628,7 @@ cocos2d::ui::Widget* PbGuiLoader::CreateWidgetFromPb(const CSWidget& pbWidget,
             } else {
                 widget->addChild(child);
             }
+            SyncPercentSizeAndPosition(child, childOpt, /*onlyWhenPercentMode=*/true);
         } else if (kind == GuiWidgetKind::ListView) {
             if (auto* lp = child->getLayoutParameter();
                 lp && lp->getLayoutType() != ax::ui::LayoutParameter::Type::LINEAR) {
@@ -1606,10 +1637,26 @@ cocos2d::ui::Widget* PbGuiLoader::CreateWidgetFromPb(const CSWidget& pbWidget,
                 child->setLayoutParameter(lin);
             }
             static_cast<cocos2d::ui::ListView*>(widget)->pushBackCustomItem(child);
+            SyncPercentSizeAndPosition(child, childOpt, /*onlyWhenPercentMode=*/true);
         } else {
+            if (parentIsNonLayout) {
+                child->setPosition(cocos2d::CCPoint(child->getPositionX() + parentAnchorOffset.x,
+                                                    child->getPositionY() + parentAnchorOffset.y));
+            }
             widget->addChild(child);
+            SyncPercentSizeAndPosition(
+                child,
+                childOpt,
+                /*onlyWhenPercentMode=*/true,
+                parentIsNonLayout ? parentAnchor : cocos2d::CCPointZero);
+            if (parentIsNonLayout &&
+                child->getPositionType() != cocos2d::ui::PositionType::PERCENT &&
+                parentSize.width > 0.0f && parentSize.height > 0.0f) {
+                child->setPositionPercent(
+                    cocos2d::CCPoint(child->getPositionX() / parentSize.width,
+                                     child->getPositionY() / parentSize.height));
+            }
         }
-        SyncPercentSizeAndPosition(child, childPb.options(), /*onlyWhenPercentMode=*/true);
     }
 
     if (auto* layoutWidget = dynamic_cast<cocos2d::ui::Layout*>(widget)) {

@@ -4267,6 +4267,91 @@ bool testIssue21NoticeWebViewLayoutAndIssue22ShutdownOrder() {
     return true;
 }
 
+// ----------------------------------------------------------------------------
+// 22. Issue #23: CocoStudio 1.x Non-Layout Parent Anchor Offset (UI_login_notice & UI_login_main)
+// ----------------------------------------------------------------------------
+bool testIssue23NonLayoutParentAnchorOffset() {
+    struct SimWidget {
+        bool  isLayout = false;
+        int   posType  = 0; // 0 = ABSOLUTE, 1 = PERCENT
+        float x = 0.0f, y = 0.0f;
+        float pctX = 0.0f, pctY = 0.0f;
+        float w = 0.0f, h = 0.0f;
+        float anchorX = 0.5f, anchorY = 0.5f;
+
+        void attachChild226ToAxmol(SimWidget& child) const {
+            const float offX = isLayout ? 0.0f : (w * anchorX);
+            const float offY = isLayout ? 0.0f : (h * anchorY);
+            if (child.posType == 1) {
+                if (!isLayout) {
+                    child.pctX += anchorX;
+                    child.pctY += anchorY;
+                }
+                if (w > 0.0f && h > 0.0f) {
+                    child.x = w * child.pctX;
+                    child.y = h * child.pctY;
+                }
+            } else {
+                child.x += offX;
+                child.y += offY;
+                if (w > 0.0f && h > 0.0f) {
+                    child.pctX = child.x / w;
+                    child.pctY = child.y / h;
+                }
+            }
+        }
+
+        std::pair<float, float> childWorldPos(const SimWidget& child) const {
+            const float bottomLeftX = x - w * anchorX;
+            const float bottomLeftY = y - h * anchorY;
+            return {bottomLeftX + child.x, bottomLeftY + child.y};
+        }
+    };
+
+    // 1. UI_login_notice.pb: Panel_33 -> Image_bg (870x570 @ 568,310, anchor 0.5,0.5) -> Button_confirm (4,-246)
+    SimWidget panel33{true, 0, 0.0f, 0.0f, 0.0f, 0.0f, 1136.0f, 640.0f, 0.0f, 0.0f};
+    SimWidget noticeBg{false, 0, 568.0f, 310.0f, 0.5f, 0.4844f, 870.0f, 570.0f, 0.5f, 0.5f};
+    SimWidget parchmentBg{false, 0, -14.0f, 12.0f, -0.0161f, 0.0211f, 1344.0f, 768.0f, 0.5f, 0.5f};
+    SimWidget btnConfirm{false, 0, 4.0f, -246.0f, 0.0046f, -0.4316f, 176.0f, 53.0f, 0.5f, 0.5f};
+    panel33.attachChild226ToAxmol(noticeBg);
+    noticeBg.attachChild226ToAxmol(parchmentBg);
+    noticeBg.attachChild226ToAxmol(btnConfirm);
+
+    REQUIRE_NEAR(noticeBg.x, 568.0f, 1e-4f);
+    REQUIRE_NEAR(noticeBg.y, 310.0f, 1e-4f);
+    REQUIRE_NEAR(btnConfirm.x, 439.0f, 1e-4f);
+    REQUIRE_NEAR(btnConfirm.y, 39.0f, 1e-4f);
+    const auto [btnWx, btnWy] = noticeBg.childWorldPos(btnConfirm);
+    REQUIRE_NEAR(btnWx, 572.0f, 1e-4f);
+    REQUIRE_NEAR(btnWy, 64.0f, 1e-4f);
+    const auto [parchWx, parchWy] = noticeBg.childWorldPos(parchmentBg);
+    REQUIRE_NEAR(parchWx, 554.0f, 1e-4f);
+    REQUIRE_NEAR(parchWy, 322.0f, 1e-4f);
+
+    // 2. UI_login_main.pb: Image_bg (694x769 @ 568,320, anchor 1.0,0.5) -> Image_4_1 (0,0, anchor 0.0,0.5)
+    SimWidget loginBgLeft{false, 0, 568.0f, 320.0f, 0.5f, 0.5f, 694.0f, 769.0f, 1.0f, 0.5f};
+    SimWidget loginBgRight{false, 0, 0.0f, 0.0f, 0.0f, 0.0f, 694.0f, 769.0f, 0.0f, 0.5f};
+    loginBgLeft.attachChild226ToAxmol(loginBgRight);
+    REQUIRE_NEAR(loginBgRight.x, 694.0f, 1e-4f);
+    REQUIRE_NEAR(loginBgRight.y, 384.5f, 1e-4f);
+    const auto [rightWx, rightWy] = loginBgLeft.childWorldPos(loginBgRight);
+    REQUIRE_NEAR(rightWx, 568.0f, 1e-4f);
+    REQUIRE_NEAR(rightWy, 320.0f, 1e-4f);
+
+    // 3. PERCENT-positioned child under non-Layout parent (e.g. pct=(0.0, -0.25) under 400x200 anchor=(0.5, 0.5))
+    SimWidget pctParent{false, 0, 300.0f, 200.0f, 0.0f, 0.0f, 400.0f, 200.0f, 0.5f, 0.5f};
+    SimWidget pctChild{false, 1, 0.0f, 0.0f, 0.1f, -0.25f, 80.0f, 40.0f, 0.5f, 0.5f};
+    pctParent.attachChild226ToAxmol(pctChild);
+    REQUIRE_NEAR(pctChild.pctX, 0.6f, 1e-4f);
+    REQUIRE_NEAR(pctChild.pctY, 0.25f, 1e-4f);
+    REQUIRE_NEAR(pctChild.x, 240.0f, 1e-4f);
+    REQUIRE_NEAR(pctChild.y, 50.0f, 1e-4f);
+    const auto [pctWx, pctWy] = pctParent.childWorldPos(pctChild);
+    REQUIRE_NEAR(pctWx, 340.0f, 1e-4f);
+    REQUIRE_NEAR(pctWy, 150.0f, 1e-4f);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -4292,5 +4377,6 @@ int main() {
     suite.run("19_Issue19_PlistbXmlFallback_NonDoubledArmaturePaths_And_SpineNullGuard", testIssue19PlistbXmlFallbackArmaturePathDedupAndSpineNullGuard);
     suite.run("20_Issue20_Spine41To42JsonNormalization_BoneInherit_Curves_And_LegacyUpgrades", testIssue20Spine41To42JsonNormalizationAndRuntimeCompatibility);
     suite.run("21_Issue21_NoticeWebViewLayout_And_Issue22_TwoStageShutdownOrder", testIssue21NoticeWebViewLayoutAndIssue22ShutdownOrder);
+    suite.run("22_Issue23_PbGuiLoader_NonLayoutParentAnchorOffset_NoticeAndLoginMain", testIssue23NonLayoutParentAnchorOffset);
     return suite.finishWithBanner();
 }
