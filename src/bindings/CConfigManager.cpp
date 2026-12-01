@@ -24,6 +24,46 @@ namespace {
 std::recursive_mutex g_configSqliteMutex;
 std::set<sqlite3_stmt*> g_busyStatements;
 
+void logConfigSqliteError(const char* fmt, ...) {
+    char buf[1024] = {};
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+
+    CCLog("%s", buf);
+    gclient::diagnostics::CrashAndTelemetry::log(
+        gclient::diagnostics::LogLevel::Error, "CConfigManager", "%s", buf);
+}
+
+bool isMissingTableSqliteError(sqlite3* db, const char* errMsg) {
+    if (errMsg && std::string_view(errMsg).find("no such table") != std::string_view::npos) {
+        return true;
+    }
+    if (db) {
+        const char* cur = sqlite3_errmsg(db);
+        if (cur && std::string_view(cur).find("no such table") != std::string_view::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void logConfigSqlitePrepareError(sqlite3* db,
+                                 const std::string& tableName,
+                                 const std::string& dbPath,
+                                 const std::string& sql,
+                                 int rc) {
+    const char* errMsg = db ? sqlite3_errmsg(db) : "null db";
+    if (isMissingTableSqliteError(db, errMsg)) {
+        logConfigSqliteError("sqlite3_prepare missing table:%s db:%s sql:%s err:%s",
+                             tableName.c_str(), dbPath.c_str(), sql.c_str(), errMsg ? errMsg : "");
+    } else {
+        logConfigSqliteError("sqlite3_prepare error table:%s db:%s sql:%s rc:%d err:%s",
+                             tableName.c_str(), dbPath.c_str(), sql.c_str(), rc, errMsg ? errMsg : "");
+    }
+}
+
 struct StmtFinalizeGuard {
     sqlite3_stmt* stmt = nullptr;
     explicit StmtFinalizeGuard(sqlite3_stmt* s) : stmt(s) {}
@@ -76,46 +116,6 @@ struct StmtExecutionScope {
     StmtExecutionScope(const StmtExecutionScope&) = delete;
     StmtExecutionScope& operator=(const StmtExecutionScope&) = delete;
 };
-
-void logConfigSqliteError(const char* fmt, ...) {
-    char buf[1024] = {};
-    va_list args;
-    va_start(args, fmt);
-    std::vsnprintf(buf, sizeof(buf), fmt, args);
-    va_end(args);
-
-    CCLog("%s", buf);
-    gclient::diagnostics::CrashAndTelemetry::log(
-        gclient::diagnostics::LogLevel::Error, "CConfigManager", "%s", buf);
-}
-
-bool isMissingTableSqliteError(sqlite3* db, const char* errMsg) {
-    if (errMsg && std::string_view(errMsg).find("no such table") != std::string_view::npos) {
-        return true;
-    }
-    if (db) {
-        const char* cur = sqlite3_errmsg(db);
-        if (cur && std::string_view(cur).find("no such table") != std::string_view::npos) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void logConfigSqlitePrepareError(sqlite3* db,
-                                 const std::string& tableName,
-                                 const std::string& dbPath,
-                                 const std::string& sql,
-                                 int rc) {
-    const char* errMsg = db ? sqlite3_errmsg(db) : "null db";
-    if (isMissingTableSqliteError(db, errMsg)) {
-        logConfigSqliteError("sqlite3_prepare missing table:%s db:%s sql:%s err:%s",
-                             tableName.c_str(), dbPath.c_str(), sql.c_str(), errMsg ? errMsg : "");
-    } else {
-        logConfigSqliteError("sqlite3_prepare error table:%s db:%s sql:%s rc:%d err:%s",
-                             tableName.c_str(), dbPath.c_str(), sql.c_str(), rc, errMsg ? errMsg : "");
-    }
-}
 
 std::string normalizeDbPath(const std::string& rawPath) {
     if (rawPath.empty()) return {};
