@@ -102,6 +102,23 @@ public:
     //   6. .jpg
     static std::vector<std::string> BuildTextureCandidatePaths(const std::string& texturePath);
 
+    // Builds texture candidate paths for a parsed sprite-sheet plist, trying
+    // `parsedTextureFileName` (relative to `loadedPlistPath` and raw) first,
+    // followed by `<plist_dir>/<stem>.png` fallback candidates.
+    static std::vector<std::string> BuildSheetTextureFallbackCandidates(
+        const std::string& loadedPlistPath,
+        const std::string& parsedTextureFileName);
+
+    // Returns true when `parsed` describes an event-only `*_m.plist` sheet or
+    // single 1x1 dummy `effect_all.png` sheet without real sprite textures.
+    static bool IsEventOnlyDummySpriteSheet(const std::string& plistPath,
+                                            const PlistbFileData& parsed);
+
+    // Builds fallback candidates (`<plist_dir>/effect_all.png`, `effect_all.png`)
+    // for dummy event-only sprite sheets.
+    static std::vector<std::string> BuildDummyEventSheetTextureCandidates(
+        const std::string& loadedPlistPath);
+
     // Port of CCSpriteFrameCache::addSpriteFramesWithBinary(plistPath, texture).
     // Automatically resolves ".plist" -> ".plistb", transparently parses either
     // binary .plistb or converted plaintext XML .plistb/.plist buffers, and probes

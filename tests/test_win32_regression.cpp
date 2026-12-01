@@ -8,6 +8,7 @@
 #include "assets/BtDecryptHook.h"
 #include "assets/PlistbLoader.h"
 #include "assets/SpineJsonCompat.h"
+#include "common/KestrelGameEndpoint.h"
 #include "common/KestrelJson.h"
 #include "assets/XmlbArmatureLoader.h"
 #if defined(GCLIENT_TEST_EGL_GL)
@@ -4873,6 +4874,202 @@ bool testM1SpriteBatchNodeCompatAndNumberPlistPvrCczToPng() {
     return true;
 }
 
+bool testM3PlistbFallbackAndConditionalGameEndpointEnv() {
+    using gclient::assets::PlistbFileData;
+    using gclient::assets::PlistbLoader;
+
+    // 25A: Category-A plist with *_output.png must fall back to <plist_dir>/<stem>.png
+    const std::string catAPlistXml = R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+    <dict>
+        <key>frames</key>
+        <dict>
+            <key>wuqiZBTX_hong_shipin_4_8_1.png</key>
+            <dict>
+                <key>frame</key>
+                <string>{{365,928},{10,15}}</string>
+                <key>offset</key>
+                <string>{-22,12}</string>
+                <key>rotated</key>
+                <false/>
+                <key>sourceColorRect</key>
+                <string>{{0,0},{10,15}}</string>
+                <key>sourceSize</key>
+                <string>{64,51}</string>
+            </dict>
+        </dict>
+        <key>metadata</key>
+        <dict>
+            <key>format</key>
+            <integer>2</integer>
+            <key>realTextureFileName</key>
+            <string>wuqiZBTX_hong_shipin_4_output.png</string>
+            <key>size</key>
+            <string>{0,0}</string>
+            <key>textureFileName</key>
+            <string>wuqiZBTX_hong_shipin_4_output.png</string>
+        </dict>
+    </dict>
+</plist>)XML";
+
+    PlistbFileData catAParsed;
+    std::string parseErr;
+    REQUIRE_TRUE(PlistbLoader::ParseXmlSpriteSheetBuffer(
+        reinterpret_cast<const uint8_t*>(catAPlistXml.data()),
+        catAPlistXml.size(),
+        &catAParsed,
+        &parseErr));
+    REQUIRE_EQ(catAParsed.textureFileName, std::string("wuqiZBTX_hong_shipin_4_output.png"));
+    REQUIRE_FALSE(PlistbLoader::IsEventOnlyDummySpriteSheet(
+        "res/ArmatureRes/arms/wuqiZBTX_hong_shipin_4.plist", catAParsed));
+
+    const auto catACands = PlistbLoader::BuildSheetTextureFallbackCandidates(
+        "res/ArmatureRes/arms/wuqiZBTX_hong_shipin_4.plist",
+        catAParsed.textureFileName);
+    const auto outIt = std::find(
+        catACands.begin(), catACands.end(),
+        std::string("res/ArmatureRes/arms/wuqiZBTX_hong_shipin_4_output.png"));
+    const auto stemIt = std::find(
+        catACands.begin(), catACands.end(),
+        std::string("res/ArmatureRes/arms/wuqiZBTX_hong_shipin_4.png"));
+    REQUIRE_TRUE(outIt != catACands.end());
+    REQUIRE_TRUE(stemIt != catACands.end());
+    REQUIRE_TRUE(outIt < stemIt);
+
+    // Same stem fallback when loaded via .plistb path and when textureFileName already equals <stem>.png
+    const auto fixedCands = PlistbLoader::BuildSheetTextureFallbackCandidates(
+        "res/ArmatureRes/arms/wuqiZBTX_hong_shipin_4.plistb",
+        "wuqiZBTX_hong_shipin_4.png");
+    REQUIRE_TRUE(!fixedCands.empty());
+    REQUIRE_EQ(fixedCands[0], std::string("res/ArmatureRes/arms/wuqiZBTX_hong_shipin_4.png"));
+    REQUIRE_EQ(
+        std::count(fixedCands.begin(), fixedCands.end(), std::string("res/ArmatureRes/arms/wuqiZBTX_hong_shipin_4.png")),
+        1);
+
+    // 25B: Category-B event-only *_m.plist with 1x1 dummy effect_all.png frame
+    const std::string eventMPlistXml = R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>frames</key>
+    <dict>
+        <key>effect_all.png</key>
+        <dict>
+            <key>frame</key>
+            <string>{{2,2},{1,1}}</string>
+            <key>offset</key>
+            <string>{0,0}</string>
+            <key>rotated</key>
+            <false/>
+            <key>sourceColorRect</key>
+            <string>{{0,0},{1,1}}</string>
+            <key>sourceSize</key>
+            <string>{1,1}</string>
+        </dict>
+    </dict>
+    <key>metadata</key>
+    <dict>
+        <key>format</key>
+        <integer>2</integer>
+        <key>realTextureFileName</key>
+        <string>guanzhijinengTX_yin_m.png</string>
+        <key>size</key>
+        <string>{0,0}</string>
+        <key>textureFileName</key>
+        <string>guanzhijinengTX_yin_m.png</string>
+    </dict>
+</dict>
+</plist>)XML";
+
+    PlistbFileData eventMParsed;
+    REQUIRE_TRUE(PlistbLoader::ParseXmlSpriteSheetBuffer(
+        reinterpret_cast<const uint8_t*>(eventMPlistXml.data()),
+        eventMPlistXml.size(),
+        &eventMParsed,
+        &parseErr));
+    REQUIRE_TRUE(PlistbLoader::IsEventOnlyDummySpriteSheet(
+        "res/ArmatureRes/MagicEffect/guanzhijinengTX_yin_m.plist", eventMParsed));
+    REQUIRE_TRUE(PlistbLoader::IsEventOnlyDummySpriteSheet(
+        "res/ArmatureRes/MagicEffect/effect_sk_shifa_luzhi_h_anger_3_m.plistb", eventMParsed));
+
+    const auto dummyCands = PlistbLoader::BuildDummyEventSheetTextureCandidates(
+        "res/ArmatureRes/MagicEffect/guanzhijinengTX_yin_m.plist");
+    REQUIRE_TRUE(std::find(dummyCands.begin(), dummyCands.end(),
+                           std::string("res/ArmatureRes/MagicEffect/effect_all.png")) != dummyCands.end());
+    REQUIRE_TRUE(std::find(dummyCands.begin(), dummyCands.end(),
+                           std::string("effect_all.png")) != dummyCands.end());
+
+    // Multi-frame sheet must NOT be treated as dummy event-only even if texture is missing
+    PlistbFileData multiFrameSheet = eventMParsed;
+    multiFrameSheet.frames.push_back(eventMParsed.frames[0]);
+    multiFrameSheet.frames.back().frameName = "frame_2.png";
+    REQUIRE_FALSE(PlistbLoader::IsEventOnlyDummySpriteSheet(
+        "res/ArmatureRes/MagicEffect/effect_sk_shifa_zhugeliang_cj_anger_10.plist",
+        multiFrameSheet));
+
+    // 25C: Conditional KESTREL_GAME_HOST / KESTREL_GAME_PORT export policy
+    {
+        // Omitted CLI and env, even with compile-time defaults -> never export env vars
+        const auto res = gclient::common::resolveGameEndpointConfig(
+            "", "", "", false, "", false, "127.0.0.1", 8160);
+        REQUIRE_EQ(res.gameHost, std::string("127.0.0.1"));
+        REQUIRE_EQ(res.gamePort, 8160);
+        REQUIRE_FALSE(res.explicitGameHost);
+        REQUIRE_FALSE(res.explicitGamePort);
+        REQUIRE_FALSE(res.exportGameHostEnv);
+        REQUIRE_FALSE(res.exportGamePortEnv);
+    }
+    {
+        // Omitted CLI, env, and defaults -> empty host, port 0, no export
+        const auto res = gclient::common::resolveGameEndpointConfig(
+            "", "", "", false, "", false);
+        REQUIRE_TRUE(res.gameHost.empty());
+        REQUIRE_EQ(res.gamePort, 0);
+        REQUIRE_FALSE(res.exportGameHostEnv);
+        REQUIRE_FALSE(res.exportGamePortEnv);
+    }
+    {
+        // Pre-existing env override -> preserved and marked for export
+        const auto res = gclient::common::resolveGameEndpointConfig(
+            "10.20.30.40", "9160", "", false, "", false, "127.0.0.1", 8160);
+        REQUIRE_EQ(res.gameHost, std::string("10.20.30.40"));
+        REQUIRE_EQ(res.gamePort, 9160);
+        REQUIRE_TRUE(res.explicitGameHost);
+        REQUIRE_TRUE(res.explicitGamePort);
+        REQUIRE_TRUE(res.exportGameHostEnv);
+        REQUIRE_TRUE(res.exportGamePortEnv);
+    }
+    {
+        // Explicit CLI flags override env and defaults
+        const auto res = gclient::common::resolveGameEndpointConfig(
+            "10.20.30.40", "9160", "127.0.0.1", true, "18160", true, "127.0.0.1", 8160);
+        REQUIRE_EQ(res.gameHost, std::string("127.0.0.1"));
+        REQUIRE_EQ(res.gamePort, 18160);
+        REQUIRE_TRUE(res.exportGameHostEnv);
+        REQUIRE_TRUE(res.exportGamePortEnv);
+    }
+    {
+        // Only --game-port supplied -> export only port, not default host
+        const auto res = gclient::common::resolveGameEndpointConfig(
+            "", "", "", false, "8260", true, "127.0.0.1", 8160);
+        REQUIRE_FALSE(res.exportGameHostEnv);
+        REQUIRE_TRUE(res.exportGamePortEnv);
+        REQUIRE_EQ(res.gamePort, 8260);
+    }
+    {
+        // Invalid port strings rejected
+        int portOut = 0;
+        REQUIRE_FALSE(gclient::common::parseTcpPort("0", portOut));
+        REQUIRE_FALSE(gclient::common::parseTcpPort("65536", portOut));
+        REQUIRE_FALSE(gclient::common::parseTcpPort("abc", portOut));
+        REQUIRE_TRUE(gclient::common::parseTcpPort("8160", portOut));
+        REQUIRE_EQ(portOut, 8160);
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -4901,5 +5098,6 @@ int main() {
     suite.run("22_Issue23_PbGuiLoader_NonLayoutParentAnchorOffset_NoticeAndLoginMain", testIssue23NonLayoutParentAnchorOffset);
     suite.run("23_Issue24_LuaWidgetAddChild_AnchorOrigin_And_Issue8_AxmolArmatureCompat", testIssue24LuaWidgetAddChildAnchorOriginAndIssue8AxmolArmature);
     suite.run("24_M1_SpriteBatchNodeCompat_And_NumberPlistPvrCczToPng", testM1SpriteBatchNodeCompatAndNumberPlistPvrCczToPng);
+    suite.run("25_M3_PlistbStemAndDummyFallback_And_ConditionalGameEndpointEnv", testM3PlistbFallbackAndConditionalGameEndpointEnv);
     return suite.finishWithBanner();
 }

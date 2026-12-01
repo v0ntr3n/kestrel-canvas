@@ -22,6 +22,7 @@ extern char** environ;
 
 #include "AppDelegate.h"
 #include "common/KestrelBinaryReader.h"
+#include "common/KestrelGameEndpoint.h"
 #include "common/KestrelUtf8.h"
 #include "diagnostics/CrashAndTelemetry.h"
 #include "ui/Win32DesktopBridge.h"
@@ -313,7 +314,8 @@ gclient::AppConfig parseArgs(const std::vector<std::string>& args) {
     }
 
     cfg.mapiUrl      = firstNonEmptyEnv({"KESTREL_MAPI_URL", "COBALT_MAPI_URL", "GCLIENT_MAPI_URL"});
-    cfg.gameHost     = firstNonEmptyEnv({"KESTREL_GAME_HOST", "COBALT_GAME_HOST", "GCLIENT_GAME_HOST"});
+    const std::string envGameHost = firstNonEmptyEnv({"KESTREL_GAME_HOST", "COBALT_GAME_HOST", "GCLIENT_GAME_HOST"});
+    const std::string envGamePort = firstNonEmptyEnv({"KESTREL_GAME_PORT", "COBALT_GAME_PORT", "GCLIENT_GAME_PORT"});
     cfg.pid          = firstNonEmptyEnv({"KESTREL_PID", "COBALT_PID", "GCLIENT_PID"});
     cfg.sessionToken = firstNonEmptyEnv({"KESTREL_TOKEN", "COBALT_TOKEN", "GCLIENT_TOKEN"});
     cfg.entryScript  = firstNonEmptyEnv({"KESTREL_ENTRY_SCRIPT", "COBALT_ENTRY_SCRIPT", "GCLIENT_ENTRY_SCRIPT"});
@@ -321,16 +323,14 @@ gclient::AppConfig parseArgs(const std::vector<std::string>& args) {
 #ifdef KESTREL_DEFAULT_MAPI_URL
     if (cfg.mapiUrl.empty()) cfg.mapiUrl = KESTREL_DEFAULT_MAPI_URL;
 #endif
+    std::string_view defaultGameHost;
+    int defaultGamePort = 0;
 #ifdef KESTREL_DEFAULT_GAME_HOST
-    if (cfg.gameHost.empty()) cfg.gameHost = KESTREL_DEFAULT_GAME_HOST;
+    defaultGameHost = KESTREL_DEFAULT_GAME_HOST;
 #endif
 #ifdef KESTREL_DEFAULT_GAME_PORT
-    if (cfg.gamePort <= 0) parsePositiveInt(std::to_string(KESTREL_DEFAULT_GAME_PORT), 1, 65535, cfg.gamePort);
+    defaultGamePort = static_cast<int>(KESTREL_DEFAULT_GAME_PORT);
 #endif
-
-    if (const std::string v = firstNonEmptyEnv({"KESTREL_GAME_PORT", "COBALT_GAME_PORT", "GCLIENT_GAME_PORT"}); !v.empty()) {
-        parsePositiveInt(v, 1, 65535, cfg.gamePort);
-    }
     if (const std::string v = firstNonEmptyEnv({"KESTREL_WIDTH", "GCLIENT_WIDTH"}); !v.empty()) {
         parsePositiveInt(v, 320, 7680, cfg.windowWidth);
     }
@@ -374,6 +374,10 @@ gclient::AppConfig parseArgs(const std::vector<std::string>& args) {
     };
 
     bool explicitBaseAssets = false;
+    bool hasCliGameHost = false;
+    std::string cliGameHost;
+    bool hasCliGamePort = false;
+    std::string cliGamePort;
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& arg = args[i];
         std::string val;
@@ -381,8 +385,14 @@ gclient::AppConfig parseArgs(const std::vector<std::string>& args) {
         else if (takeValue(i, arg, "--base-assets-dir", val)) { cfg.baseAssetsDir = normalizeDiscoveredPath(utf8ToFsPath(val)); explicitBaseAssets = true; }
         else if (takeValue(i, arg, "--profile-dir", val))     cfg.profileDir = normalizeDiscoveredPath(utf8ToFsPath(val));
         else if (takeValue(i, arg, "--mapi-url", val))        cfg.mapiUrl = val;
-        else if (takeValue(i, arg, "--game-host", val))       cfg.gameHost = val;
-        else if (takeValue(i, arg, "--game-port", val))       parsePositiveInt(val, 1, 65535, cfg.gamePort);
+        else if (takeValue(i, arg, "--game-host", val))       { cliGameHost = val; hasCliGameHost = true; }
+        else if (takeValue(i, arg, "--game-port", val)) {
+            int tmpPort = 0;
+            if (parsePositiveInt(val, 1, 65535, tmpPort)) {
+                cliGamePort = val;
+                hasCliGamePort = true;
+            }
+        }
         else if (takeValue(i, arg, "--pid", val))             cfg.pid = val;
         else if (takeValue(i, arg, "--token", val))           cfg.sessionToken = val;
         else if (takeValue(i, arg, "--entry-script", val))    cfg.entryScript = val;
@@ -394,19 +404,28 @@ gclient::AppConfig parseArgs(const std::vector<std::string>& args) {
         else if (takeBoolFlag(arg, "--headless-server", cfg.headlessServer)) {}
     }
 
+    const gclient::common::GameEndpointResolution endpoint =
+        gclient::common::resolveGameEndpointConfig(
+            envGameHost, envGamePort,
+            cliGameHost, hasCliGameHost,
+            cliGamePort, hasCliGamePort,
+            defaultGameHost, defaultGamePort);
+    cfg.gameHost = endpoint.gameHost;
+    cfg.gamePort = endpoint.gamePort;
+
     if (!explicitBaseAssets && cfg.baseAssetsDir.empty() && !cfg.resourcesDir.empty()) {
         cfg.baseAssetsDir = autoDiscoverBaseAssetsDir(exeDir, cfg.resourcesDir);
     }
 
     for (const auto& [envKey, strVal] : std::initializer_list<std::pair<const char*, const std::string*>>{
              {"KESTREL_MAPI_URL", &cfg.mapiUrl},
-             {"KESTREL_GAME_HOST", &cfg.gameHost},
              {"KESTREL_PID", &cfg.pid},
              {"KESTREL_TOKEN", &cfg.sessionToken},
              {"KESTREL_ENTRY_SCRIPT", &cfg.entryScript}}) {
         if (!strVal->empty()) writeEnvUtf8Single(envKey, *strVal);
     }
-    if (cfg.gamePort > 0) writeEnvUtf8Single("KESTREL_GAME_PORT", std::to_string(cfg.gamePort));
+    if (endpoint.exportGameHostEnv) writeEnvUtf8Single("KESTREL_GAME_HOST", cfg.gameHost);
+    if (endpoint.exportGamePortEnv) writeEnvUtf8Single("KESTREL_GAME_PORT", std::to_string(cfg.gamePort));
     if (cfg.skipHotupdate) writeEnvUtf8Single("KESTREL_SKIP_HOTUPDATE", "1");
     if (cfg.headlessServer) {
         writeEnvUtf8Single("KESTREL_HEADLESS_SERVER", "1");

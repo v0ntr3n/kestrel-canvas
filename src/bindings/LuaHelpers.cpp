@@ -832,6 +832,27 @@ int hook_ArmatureAnimation_setMovementLoopByName(lua_State* L) {
     return 0;
 }
 
+int hook_ArmatureAnimation_stop(lua_State* L) {
+    if (auto* anim = lb::getAxObject<cocostudio::ArmatureAnimation>(L, 1)) {
+        anim->stop();
+    }
+    return 0;
+}
+
+int hook_ArmatureAnimation_pause(lua_State* L) {
+    if (auto* anim = lb::getAxObject<cocostudio::ArmatureAnimation>(L, 1)) {
+        anim->pause();
+    }
+    return 0;
+}
+
+int hook_ArmatureAnimation_resume(lua_State* L) {
+    if (auto* anim = lb::getAxObject<cocostudio::ArmatureAnimation>(L, 1)) {
+        anim->resume();
+    }
+    return 0;
+}
+
 int hook_Armature_create(lua_State* L) {
     const int argc = lua_gettop(L) - 1;
     ax::extension::GClientArmature* arm = nullptr;
@@ -4119,6 +4140,9 @@ void RegisterAssetLoaderHooks(lua_State* L) {
     };
     static constexpr luaL_Reg kArmAnimHooks[] = {
         {"setMovementLoopByName", hook_ArmatureAnimation_setMovementLoopByName},
+        {"stop", hook_ArmatureAnimation_stop},
+        {"pause", hook_ArmatureAnimation_pause},
+        {"resume", hook_ArmatureAnimation_resume},
     };
     static constexpr luaL_Reg kArmatureHooks[] = {
         {"create", hook_Armature_create},

@@ -830,6 +830,126 @@ bool testLua226CompatShimSpriteFrameCacheAxmolAliases() {
     return vm.evalExpectString(verifyScript, "spriteframecache_aliases_verified", "SpriteFrameCache Alias Shim Error");
 }
 
+bool testLua226CompatShimArmatureAnimationBindings() {
+    ScopedLuaVm vm;
+    CHECK_ABI(vm.L != nullptr);
+
+    const char* setupMocks = R"LUA(
+        local reg = {}
+        local udMeta = {}
+        local stateLog = {}
+        local nativeStopped, nativePaused, nativeResumed = 0, 0, 0
+
+        local function makeIsClass(typeName, baseTypeName, methods)
+            local mt = methods or {}
+            mt.__tolua_type = typeName
+            local baseMt = baseTypeName and reg[baseTypeName] or nil
+            mt.__base_mt = baseMt
+            mt.__index = function(obj, k)
+                if type(obj) == "userdata" then
+                    local cur = udMeta[obj]
+                    while cur do
+                        local v = rawget(cur, k)
+                        if v ~= nil then return v end
+                        cur = cur.__base_mt
+                    end
+                    return nil
+                end
+                local v = rawget(mt, k)
+                if v ~= nil then return v end
+                return baseMt and rawget(baseMt, k) or nil
+            end
+            reg[typeName] = mt
+            local cls = { [".isclass"] = true }
+            setmetatable(cls, mt)
+            rawset(mt, "create", rawget(mt, "create") or function()
+                local u = newproxy(true)
+                local um = getmetatable(u)
+                udMeta[u] = mt
+                um.__index = mt.__index
+                return u
+            end)
+            return cls
+        end
+
+        tolua = {
+            type = function(o)
+                if type(o) == "userdata" and udMeta[o] then return udMeta[o].__tolua_type end
+                return type(o)
+            end,
+            cast = function(o, targetType)
+                if type(o) ~= "userdata" then return o end
+                local targetMt = reg[targetType]
+                if not targetMt then return targetType end
+                udMeta[o] = targetMt
+                return o
+            end,
+        }
+
+        ax = { Object = makeIsClass("ax.Object", nil, {}) }
+        ax.Node = makeIsClass("ax.Node", "ax.Object", {})
+        ccs = {}
+        ccs.ArmatureAnimation = makeIsClass("ccs.ArmatureAnimation", "ax.Object", {
+            play = function(self, name) table.insert(stateLog, "play:" .. tostring(name)) end,
+            getCurrentMovementID = function() return "idle" end,
+            gotoAndPause = function(self, frame) table.insert(stateLog, "gotoAndPause:" .. tostring(frame)) end,
+            -- Exact contract of native kArmAnimHooks {stop, pause, resume} registered in LuaHelpers.cpp:
+            stop = function(self)
+                if type(self) == "userdata" and not tolua.isnull(self) then
+                    nativeStopped = nativeStopped + 1
+                    table.insert(stateLog, "native_stop")
+                end
+            end,
+            pause = function(self)
+                if type(self) == "userdata" and not tolua.isnull(self) then
+                    nativePaused = nativePaused + 1
+                    table.insert(stateLog, "native_pause")
+                end
+            end,
+            resume = function(self)
+                if type(self) == "userdata" and not tolua.isnull(self) then
+                    nativeResumed = nativeResumed + 1
+                    table.insert(stateLog, "native_resume")
+                end
+            end,
+        })
+        _G.__getAnimState = function()
+            return stateLog, nativeStopped, nativePaused, nativeResumed
+        end
+    )LUA";
+    CHECK_ABI(luaL_dostring(vm.L, setupMocks) == 0);
+    CHECK_ABI(gclient::compat::InstallLua226CompatShim(vm.L));
+
+    const char* verifyScript = R"LUA(
+        assert(CCArmatureAnimation == ccs.ArmatureAnimation, "CCArmatureAnimation alias missing")
+        assert(type(ccs.ArmatureAnimation.stop) == "function", "missing stop")
+        assert(type(ccs.ArmatureAnimation.pause) == "function", "missing pause")
+        assert(type(ccs.ArmatureAnimation.resume) == "function", "missing resume")
+
+        local anim = ccs.ArmatureAnimation:create()
+        assert(type(anim.stop) == "function")
+        assert(type(anim.pause) == "function")
+        assert(type(anim.resume) == "function")
+
+        anim:pause()
+        anim:resume()
+        anim:stop()
+
+        -- Safe null / invalid self handling (must not error)
+        assert(pcall(ccs.ArmatureAnimation.stop, nil))
+        assert(pcall(ccs.ArmatureAnimation.pause, {}))
+        assert(pcall(ccs.ArmatureAnimation.resume, "invalid"))
+
+        local log, nStop, nPause, nResume = __getAnimState()
+        assert(nPause == 1 and nResume == 1 and nStop == 1,
+               "native ArmatureAnimation hooks overwritten or skipped")
+        assert(#log == 3 and log[1] == "native_pause" and log[2] == "native_resume" and log[3] == "native_stop",
+               "unexpected call log")
+        return "armature_animation_bindings_verified"
+    )LUA";
+    return vm.evalExpectString(verifyScript, "armature_animation_bindings_verified", "ArmatureAnimation Bindings Error");
+}
+
 bool testWin32InProcessCrtHygiene() {
 #ifdef _WIN32
     HMODULE hLua = ::GetModuleHandleW(L"lua51.dll");
@@ -869,6 +989,7 @@ int main() {
     suite.run("04d_Lua226CompatShim_CleanupBoolForwarding_NodeAndWidget", testLua226CompatShimCleanupBoolForwarding);
     suite.run("04e_Lua226CompatShim_SpriteBatchNode_Aliases_And_Overloads", testLua226CompatShimSpriteBatchNodeAliasesAndOverloads);
     suite.run("04f_Lua226CompatShim_SpriteFrameCache_AxmolGetSpriteFrameAliases", testLua226CompatShimSpriteFrameCacheAxmolAliases);
+    suite.run("04g_Lua226CompatShim_ArmatureAnimation_StopPauseResume", testLua226CompatShimArmatureAnimationBindings);
     suite.run("05_Win32InProcess_Lua51Exports_And_ZeroLegacyCrtHygiene", testWin32InProcessCrtHygiene);
     return suite.finishWithBanner();
 }

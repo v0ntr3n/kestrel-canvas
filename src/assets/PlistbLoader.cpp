@@ -449,7 +449,8 @@ cocos2d::CCDictionary* BuildSpriteSheetDictionary(const PlistbFileData& parsed) 
 }
 
 cocos2d::CCTexture2D* LoadFirstMatchingTexture(const std::vector<std::string>& candidateList) {
-    auto* texCache = ax::Director::getInstance()->getTextureCache();
+    auto* dir      = ax::Director::getInstance();
+    auto* texCache = dir ? dir->getTextureCache() : nullptr;
     if (!texCache) return nullptr;
     if (auto* fu = ax::FileUtils::getInstance()) {
         for (const std::string& cand : candidateList) {
@@ -463,6 +464,51 @@ cocos2d::CCTexture2D* LoadFirstMatchingTexture(const std::vector<std::string>& c
         if (auto* tex = texCache->addImage(cand.c_str())) return tex;
     }
     return nullptr;
+}
+
+cocos2d::CCTexture2D* CreateOrGetDummy1x1TransparentTexture() {
+    static constexpr char kDummyTexKey[] = "__kestrel_dummy_1x1_transparent";
+    // Valid 68-byte 1x1 RGBA8888 fully-transparent PNG.
+    static constexpr uint8_t kTransparentPng1x1[68] = {
+        0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au,
+        0x00u, 0x00u, 0x00u, 0x0Du, 0x49u, 0x48u, 0x44u, 0x52u,
+        0x00u, 0x00u, 0x00u, 0x01u, 0x00u, 0x00u, 0x00u, 0x01u,
+        0x08u, 0x06u, 0x00u, 0x00u, 0x00u, 0x1Fu, 0x15u, 0xC4u,
+        0x89u, 0x00u, 0x00u, 0x00u, 0x0Bu, 0x49u, 0x44u, 0x41u,
+        0x54u, 0x78u, 0xDAu, 0x63u, 0x60u, 0x00u, 0x02u, 0x00u,
+        0x00u, 0x05u, 0x00u, 0x01u, 0xE9u, 0xFAu, 0xDCu, 0xD8u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x49u, 0x45u, 0x4Eu, 0x44u,
+        0xAEu, 0x42u, 0x60u, 0x82u,
+    };
+
+    auto* dir      = ax::Director::getInstance();
+    auto* texCache = dir ? dir->getTextureCache() : nullptr;
+    if (texCache) {
+        if (auto* existing = texCache->getTextureForKey(kDummyTexKey)) {
+            return existing;
+        }
+    }
+
+    auto* img = new ax::Image();
+    if (!img->initWithImageData(kTransparentPng1x1, sizeof(kTransparentPng1x1))) {
+        img->release();
+        return nullptr;
+    }
+
+    cocos2d::CCTexture2D* tex = nullptr;
+    if (texCache) {
+        tex = texCache->addImage(img, kDummyTexKey);
+    } else {
+        tex = new cocos2d::CCTexture2D();
+        if (tex->initWithImage(img)) {
+            tex->autorelease();
+        } else {
+            delete tex;
+            tex = nullptr;
+        }
+    }
+    img->release();
+    return tex;
 }
 
 #endif // GCLIENT_ENABLE_COCOS2DX
@@ -803,6 +849,73 @@ std::vector<std::string> PlistbLoader::BuildTextureCandidatePaths(const std::str
     return candidates;
 }
 
+std::vector<std::string> PlistbLoader::BuildSheetTextureFallbackCandidates(
+    const std::string& loadedPlistPath,
+    const std::string& parsedTextureFileName) {
+    std::vector<std::string> candidateList;
+    const std::string        normPlist  = NormalizeAssetPath(loadedPlistPath);
+    const std::string        texRelPath = NormalizeAssetPath(parsedTextureFileName);
+
+    if (!texRelPath.empty()) {
+        const size_t      slashPos = normPlist.find_last_of('/');
+        const std::string plistDir =
+            (slashPos != std::string::npos) ? normPlist.substr(0, slashPos + 1) : std::string{};
+        const std::string relBaseTex =
+            (!plistDir.empty() && startsWithAsciiCI(texRelPath, plistDir))
+                ? texRelPath
+                : ResolveRelativeAssetPath(texRelPath, normPlist);
+        for (const std::string& c : BuildTextureCandidatePaths(relBaseTex)) {
+            AppendUniqueCandidate(candidateList, c);
+        }
+        for (const std::string& c : BuildTextureCandidatePaths(texRelPath)) {
+            AppendUniqueCandidate(candidateList, c);
+        }
+    }
+
+    if (!normPlist.empty()) {
+        const std::string stemPng = StripTextureExtension(normPlist) + ".png";
+        for (const std::string& c : BuildTextureCandidatePaths(stemPng)) {
+            AppendUniqueCandidate(candidateList, c);
+        }
+    }
+    return candidateList;
+}
+
+bool PlistbLoader::IsEventOnlyDummySpriteSheet(const std::string& plistPath,
+                                               const PlistbFileData& parsed) {
+    const std::string normPlist = NormalizeAssetPath(plistPath);
+    const std::string stem      = StripTextureExtension(normPlist);
+    const bool        isEventM  = endsWithAsciiCI(stem, "_m");
+
+    if (parsed.frames.empty()) {
+        return isEventM;
+    }
+    if (parsed.frames.size() != 1) {
+        return false;
+    }
+    const PlistbFrameRecord& rec = parsed.frames[0];
+    const bool isTinyDummyRect   = (rec.rectWidth <= 1.0f && rec.rectHeight <= 1.0f);
+    const bool isEffectAllDummy =
+        gclient::common::equalsAsciiCI(rec.frameName, "effect_all.png") && isTinyDummyRect;
+    return isEffectAllDummy || (isEventM && isTinyDummyRect);
+}
+
+std::vector<std::string> PlistbLoader::BuildDummyEventSheetTextureCandidates(
+    const std::string& loadedPlistPath) {
+    std::vector<std::string> candidates;
+    const std::string        normPlist = NormalizeAssetPath(loadedPlistPath);
+    if (!normPlist.empty()) {
+        const std::string relEffectAll = ResolveRelativeAssetPath("effect_all.png", normPlist);
+        for (const std::string& c : BuildTextureCandidatePaths(relEffectAll)) {
+            AppendUniqueCandidate(candidates, c);
+        }
+    }
+    for (const std::string& c : BuildTextureCandidatePaths("effect_all.png")) {
+        AppendUniqueCandidate(candidates, c);
+    }
+    return candidates;
+}
+
 bool PlistbLoader::AddSpriteFramesFromPlistbFile(const std::string& plistPath,
                                                  cocos2d::CCTexture2D* texture,
                                                  cocos2d::CCSpriteFrameCache* cache) {
@@ -851,10 +964,15 @@ bool PlistbLoader::AddSpriteFramesWithBinary(const std::string& plistPath,
         parsed.textureFileName = StripTextureExtension(loadedPath) + ".png";
     }
 
-    cocos2d::CCTexture2D* targetTexture = texture;
+    cocos2d::CCTexture2D* targetTexture   = texture;
+    bool                  usingDummy1x1Tex = false;
     if (!targetTexture) {
         const std::string        texRelPath    = NormalizeAssetPath(parsed.textureFileName);
-        const std::string        relBaseTex    = startsWithAsciiCI(texRelPath, loadedPath.substr(0, loadedPath.find_last_of('/') + 1))
+        const size_t             slashPos      = loadedPath.find_last_of('/');
+        const std::string        plistDir      = (slashPos != std::string::npos)
+                                                     ? loadedPath.substr(0, slashPos + 1)
+                                                     : std::string{};
+        const std::string        relBaseTex    = (!plistDir.empty() && startsWithAsciiCI(texRelPath, plistDir))
                                                      ? texRelPath
                                                      : ResolveRelativeAssetPath(texRelPath, loadedPath);
         std::vector<std::string> candidateList = BuildTextureCandidatePaths(relBaseTex);
@@ -870,7 +988,27 @@ bool PlistbLoader::AddSpriteFramesWithBinary(const std::string& plistPath,
                 }
             }
         }
+        for (const std::string& c :
+             BuildSheetTextureFallbackCandidates(loadedPath, parsed.textureFileName)) {
+            AppendUniqueCandidate(candidateList, c);
+        }
+        if (normBasePath != loadedPath) {
+            for (const std::string& c :
+                 BuildSheetTextureFallbackCandidates(normBasePath, parsed.textureFileName)) {
+                AppendUniqueCandidate(candidateList, c);
+            }
+        }
         targetTexture = LoadFirstMatchingTexture(candidateList);
+        if (!targetTexture && IsEventOnlyDummySpriteSheet(loadedPath, parsed)) {
+            targetTexture =
+                LoadFirstMatchingTexture(BuildDummyEventSheetTextureCandidates(loadedPath));
+            if (!targetTexture) {
+                targetTexture = CreateOrGetDummy1x1TransparentTexture();
+                if (targetTexture) {
+                    usingDummy1x1Tex = true;
+                }
+            }
+        }
         if (!targetTexture) {
             cocos2d::CCLog("cocos2d: CCSpriteFrameCache: Couldn't load texture: %s (from %s)",
                            relBaseTex.c_str(),
@@ -888,10 +1026,20 @@ bool PlistbLoader::AddSpriteFramesWithBinary(const std::string& plistPath,
 
     for (const auto& rec : parsed.frames) {
         if (rec.frameName.empty()) continue;
+        float rx = rec.rectX;
+        float ry = rec.rectY;
+        float rw = rec.rectWidth;
+        float rh = rec.rectHeight;
+        if (usingDummy1x1Tex) {
+            rx = 0.0f;
+            ry = 0.0f;
+            rw = (rw > 0.0f && rw <= 1.0f) ? rw : 1.0f;
+            rh = (rh > 0.0f && rh <= 1.0f) ? rh : 1.0f;
+        }
         auto* frame = new cocos2d::CCSpriteFrame();
         frame->initWithTexture(
             targetTexture,
-            cocos2d::CCRect(rec.rectX, rec.rectY, rec.rectWidth, rec.rectHeight),
+            cocos2d::CCRect(rx, ry, rw, rh),
             rec.rotated,
             cocos2d::CCPoint(rec.offsetX, rec.offsetY),
             cocos2d::CCSize(rec.originalWidth, rec.originalHeight));

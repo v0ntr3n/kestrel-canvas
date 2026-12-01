@@ -38,7 +38,11 @@ struct StmtExecutionScope {
     sqlite3_stmt* stmt = nullptr;
     bool ownsTempStmt = false;
 
-    StmtExecutionScope(sqlite3* db, sqlite3_stmt* cachedStmt, const std::string& fallbackSql) {
+    StmtExecutionScope(sqlite3* db,
+                       sqlite3_stmt* cachedStmt,
+                       const std::string& fallbackSql,
+                       const std::string& tableName,
+                       const std::string& dbPath) {
         if (cachedStmt && g_busyStatements.find(cachedStmt) == g_busyStatements.end()) {
             stmt = cachedStmt;
             g_busyStatements.insert(stmt);
@@ -46,10 +50,13 @@ struct StmtExecutionScope {
             sqlite3_clear_bindings(stmt);
         } else if (db && !fallbackSql.empty()) {
             sqlite3_stmt* tmp = nullptr;
-            if (sqlite3_prepare_v2(db, fallbackSql.c_str(), -1, &tmp, nullptr) == SQLITE_OK && tmp) {
+            const int rc = sqlite3_prepare_v2(db, fallbackSql.c_str(), -1, &tmp, nullptr);
+            if (rc == SQLITE_OK && tmp) {
                 stmt = tmp;
                 ownsTempStmt = true;
                 g_busyStatements.insert(stmt);
+            } else {
+                logConfigSqlitePrepareError(db, tableName, dbPath, fallbackSql, rc);
             }
         }
     }
@@ -80,6 +87,34 @@ void logConfigSqliteError(const char* fmt, ...) {
     CCLog("%s", buf);
     gclient::diagnostics::CrashAndTelemetry::log(
         gclient::diagnostics::LogLevel::Error, "CConfigManager", "%s", buf);
+}
+
+bool isMissingTableSqliteError(sqlite3* db, const char* errMsg) {
+    if (errMsg && std::string_view(errMsg).find("no such table") != std::string_view::npos) {
+        return true;
+    }
+    if (db) {
+        const char* cur = sqlite3_errmsg(db);
+        if (cur && std::string_view(cur).find("no such table") != std::string_view::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void logConfigSqlitePrepareError(sqlite3* db,
+                                 const std::string& tableName,
+                                 const std::string& dbPath,
+                                 const std::string& sql,
+                                 int rc) {
+    const char* errMsg = db ? sqlite3_errmsg(db) : "null db";
+    if (isMissingTableSqliteError(db, errMsg)) {
+        logConfigSqliteError("sqlite3_prepare missing table:%s db:%s sql:%s err:%s",
+                             tableName.c_str(), dbPath.c_str(), sql.c_str(), errMsg ? errMsg : "");
+    } else {
+        logConfigSqliteError("sqlite3_prepare error table:%s db:%s sql:%s rc:%d err:%s",
+                             tableName.c_str(), dbPath.c_str(), sql.c_str(), rc, errMsg ? errMsg : "");
+    }
 }
 
 std::string normalizeDbPath(const std::string& rawPath) {
@@ -254,9 +289,9 @@ bool CTable::init() {
     if (!m_db || m_tableName.empty()) return false;
 
     const std::string sql = "SELECT * FROM main." + quoteSqlIdentifier(m_tableName) + " WHERE id = ?1";
-    if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &m_stmtById, nullptr) != SQLITE_OK) {
-        logConfigSqliteError("sqlite3_prepare sql:%s db:%s failed:%s",
-                             sql.c_str(), m_dbPath.c_str(), sqlite3_errmsg(m_db));
+    const int prepRc = sqlite3_prepare_v2(m_db, sql.c_str(), -1, &m_stmtById, nullptr);
+    if (prepRc != SQLITE_OK) {
+        logConfigSqlitePrepareError(m_db, m_tableName, m_dbPath, sql, prepRc);
         m_stmtById = nullptr;
         return false;
     }
@@ -265,11 +300,20 @@ bool CTable::init() {
 
 CCArray* CTable::getRowById(const std::string& id) {
     std::lock_guard<std::recursive_mutex> lock(g_configSqliteMutex);
-    if (!m_db || !m_stmtById) return nullptr;
+    if (!m_db) {
+        logConfigSqliteError("CConfigManager::getRowById null db table:%s id:%s",
+                             m_tableName.c_str(), id.c_str());
+        return nullptr;
+    }
+    if (!m_stmtById) {
+        logConfigSqliteError("CConfigManager::getRowById unprepared/missing table:%s db:%s id:%s",
+                             m_tableName.c_str(), m_dbPath.c_str(), id.c_str());
+        return nullptr;
+    }
 
     const std::string fallbackSql =
         "SELECT * FROM main." + quoteSqlIdentifier(m_tableName) + " WHERE id = ?1";
-    StmtExecutionScope scope(m_db, m_stmtById, fallbackSql);
+    StmtExecutionScope scope(m_db, m_stmtById, fallbackSql, m_tableName, m_dbPath);
     sqlite3_stmt* activeStmt = scope.stmt;
     if (!activeStmt) return nullptr;
 
@@ -296,10 +340,12 @@ CCArray* CTable::getRowById(const std::string& id) {
 
     if (stepRc != SQLITE_ROW) {
         if (stepRc != SQLITE_DONE) {
-            logConfigSqliteError("sqlite3_step error table:%s id:%s rc:%d err:%s",
-                                 m_tableName.c_str(), id.c_str(), stepRc, sqlite3_errmsg(m_db));
+            logConfigSqliteError("sqlite3_step error table:%s db:%s id:%s rc:%d err:%s",
+                                 m_tableName.c_str(), m_dbPath.c_str(), id.c_str(),
+                                 stepRc, sqlite3_errmsg(m_db));
         } else {
-            CCLog("sqlite3_step not found table:%s id:%s", m_tableName.c_str(), id.c_str());
+            CCLog("sqlite3_step row id not found table:%s id:%s db:%s",
+                  m_tableName.c_str(), id.c_str(), m_dbPath.c_str());
         }
         return nullptr;
     }
@@ -360,9 +406,9 @@ CCArray* CTable::getColName() {
 
     const std::string sql = "SELECT * FROM main." + quoteSqlIdentifier(m_tableName) + " LIMIT 1";
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK || !stmt) {
-        logConfigSqliteError("sqlite3_prepare sql:%s db:%s failed:%s",
-                             sql.c_str(), m_dbPath.c_str(), sqlite3_errmsg(m_db));
+    const int prepRc = sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr);
+    if (prepRc != SQLITE_OK || !stmt) {
+        logConfigSqlitePrepareError(m_db, m_tableName, m_dbPath, sql, prepRc);
         return arr;
     }
     StmtFinalizeGuard stmtGuard(stmt);
@@ -390,9 +436,9 @@ CCArray* CTable::getIdsByConditionStr(const std::string& condition) {
     const std::string sql =
         "SELECT id FROM main." + quoteSqlIdentifier(m_tableName) + " WHERE " + condition;
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK || !stmt) {
-        logConfigSqliteError("sqlite3_prepare sql:%s db:%s failed:%s",
-                             sql.c_str(), m_dbPath.c_str(), sqlite3_errmsg(m_db));
+    const int prepRc = sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr);
+    if (prepRc != SQLITE_OK || !stmt) {
+        logConfigSqlitePrepareError(m_db, m_tableName, m_dbPath, sql, prepRc);
         return arr;
     }
     StmtFinalizeGuard stmtGuard(stmt);
