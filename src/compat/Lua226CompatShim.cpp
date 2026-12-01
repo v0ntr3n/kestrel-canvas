@@ -524,6 +524,28 @@ do
     if aliasDst and aliasSrc then _defCls(cls, aliasDst, cls[aliasSrc]) end
   end
   _bindSingleton(ax.SpriteFrameCache,    "sharedSpriteFrameCache",    "purgeSharedSpriteFrameCache", "spriteFrameByName", "getSpriteFrameByName")
+  if ax.SpriteFrameCache then
+    local _sfcGet = ax.SpriteFrameCache.getSpriteFrameByName or ax.SpriteFrameCache.getSpriteFrame
+    local _sfcOk, _sfcInst = pcall(function() return ax.SpriteFrameCache:getInstance() end)
+    local _sfcMt = _sfcOk and _sfcInst and getmetatable(_sfcInst) or nil
+    if not _sfcGet and _sfcOk and _sfcInst then
+      _sfcGet = _sfcInst.getSpriteFrameByName or _sfcInst.getSpriteFrame
+    end
+    if type(_sfcGet) == "function" then
+      local _sfcSafeGet = function(self, name)
+        local tgt = (type(self) == "userdata") and self or ax.SpriteFrameCache:getInstance()
+        return _sfcGet(tgt, name)
+      end
+      _defCls(ax.SpriteFrameCache, "getSpriteFrameByName", _sfcSafeGet)
+      _defCls(ax.SpriteFrameCache, "spriteFrameByName", _sfcSafeGet)
+      if rawget(ax.SpriteFrameCache, "getSpriteFrameByName") == nil then rawset(ax.SpriteFrameCache, "getSpriteFrameByName", _sfcSafeGet) end
+      if rawget(ax.SpriteFrameCache, "spriteFrameByName") == nil then rawset(ax.SpriteFrameCache, "spriteFrameByName", _sfcSafeGet) end
+      if type(_sfcMt) == "table" then
+        if rawget(_sfcMt, "getSpriteFrameByName") == nil then rawset(_sfcMt, "getSpriteFrameByName", _sfcSafeGet) end
+        if rawget(_sfcMt, "spriteFrameByName") == nil then rawset(_sfcMt, "spriteFrameByName", _sfcSafeGet) end
+      end
+    end
+  end
   _bindSingleton(ax.FileUtils,           "sharedFileUtils")
   _bindSingleton(ax.UserDefault,         "sharedUserDefault")
   _bindSingleton(ax.Application,         "sharedApplication")

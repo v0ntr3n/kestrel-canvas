@@ -631,7 +631,8 @@ int hook_SpriteFrameCache_addSpriteFrames(lua_State* L) {
 }
 
 int hook_SpriteFrameCache_removeSpriteFramesFromFile(lua_State* L) {
-    if (const char* plist = lua_tostring(L, 2); plist && *plist) {
+    const int arg = lb::firstArgIndex(L);
+    if (const char* plist = lua_tostring(L, arg); plist && *plist) {
         (void)gclient::assets::PlistbLoader::RemoveSpriteFramesWithBinary(plist);
         const std::string resolved = gclient::compat::ResolveConvertedAssetPath(plist);
         if (ax::FileUtils::getInstance()->isFileExist(resolved)) {
@@ -639,6 +640,45 @@ int hook_SpriteFrameCache_removeSpriteFramesFromFile(lua_State* L) {
         }
     }
     return 0;
+}
+
+int hook_SpriteFrameCache_getSpriteFrameByName(lua_State* L) {
+    const int arg = lb::firstArgIndex(L);
+    if (lua_gettop(L) < arg || lua_isnil(L, arg)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const char* name = lua_tostring(L, arg);
+    if (!name || !*name) {
+        lua_pushnil(L);
+        return 1;
+    }
+    auto* sfc = ax::SpriteFrameCache::getInstance();
+    if (!sfc) {
+        lua_pushnil(L);
+        return 1;
+    }
+    ax::SpriteFrame* sf = sfc->getSpriteFrameByName(name);
+    if (!sf) {
+        const char* strippedHash = (*name == '#') ? (name + 1) : name;
+        if (strippedHash != name && *strippedHash) {
+            sf = sfc->getSpriteFrameByName(strippedHash);
+        }
+        if (!sf && *strippedHash) {
+            const std::string norm = gclient::assets::NormalizeAssetPath(strippedHash);
+            if (!norm.empty() && norm != strippedHash) {
+                sf = sfc->getSpriteFrameByName(norm);
+            }
+            if (!sf && norm.starts_with("res/")) {
+                const std::string withoutRes = norm.substr(4);
+                if (!withoutRes.empty()) {
+                    sf = sfc->getSpriteFrameByName(withoutRes);
+                }
+            }
+        }
+    }
+    pushAxObj(L, sf, "ax.SpriteFrame");
+    return 1;
 }
 
 int hook_GUIReader_widgetFromJsonFile(lua_State* L) {
@@ -853,11 +893,12 @@ bool readLuaRectOpt(lua_State* L, int idx, ax::Rect& out) {
 // --- Unified Safe Sprite & Scale9Sprite Creation Templates ---
 template <typename NodeT, lb::FixedName Tag>
 int hookCreateSpriteLike(lua_State* L) {
-    if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
-        if (const char* rawPath = lua_tostring(L, 2); rawPath && *rawPath) {
+    const int arg = lb::firstArgIndex(L);
+    if (lua_gettop(L) >= arg && !lua_isnil(L, arg)) {
+        if (const char* rawPath = lua_tostring(L, arg); rawPath && *rawPath) {
             ax::Rect r2 = ax::Rect::ZERO, r3 = ax::Rect::ZERO;
-            const bool hasR2 = readLuaRectOpt(L, 3, r2);
-            const bool hasR3 = readLuaRectOpt(L, 4, r3);
+            const bool hasR2 = readLuaRectOpt(L, arg + 1, r2);
+            const bool hasR3 = readLuaRectOpt(L, arg + 2, r3);
             const std::string resolved = gclient::compat::ResolveConvertedAssetPath(rawPath);
             if (ax::FileUtils::getInstance()->isFileExist(resolved)) {
                 NodeT* obj = nullptr;
@@ -896,19 +937,30 @@ int hookCreateSpriteLike(lua_State* L) {
 
 template <typename NodeT, lb::FixedName Tag, bool FallbackToFile>
 int hookCreateWithFrameNameLike(lua_State* L) {
-    if (const char* name = lua_tostring(L, 2); name && *name) {
-        if (auto* sf = ax::SpriteFrameCache::getInstance()->getSpriteFrameByName(name)) {
-            if (auto* obj = NodeT::createWithSpriteFrame(sf)) {
-                pushAxObj(L, obj, Tag.c_str());
-                return 1;
+    const int arg = lb::firstArgIndex(L);
+    if (lua_gettop(L) >= arg && !lua_isnil(L, arg)) {
+        if (const char* name = lua_tostring(L, arg); name && *name) {
+            auto* sfc = ax::SpriteFrameCache::getInstance();
+            const char* strippedHash = (*name == '#') ? (name + 1) : name;
+            ax::SpriteFrame* sf = sfc ? sfc->getSpriteFrameByName(name) : nullptr;
+            if (!sf && sfc && strippedHash != name && *strippedHash) {
+                sf = sfc->getSpriteFrameByName(strippedHash);
             }
-        }
-        if constexpr (FallbackToFile) {
-            const std::string resolved = gclient::compat::ResolveConvertedAssetPath(name);
-            if (ax::FileUtils::getInstance()->isFileExist(resolved)) {
-                if (auto* obj = NodeT::create(resolved)) {
+            if (sf) {
+                if (auto* obj = NodeT::createWithSpriteFrame(sf)) {
                     pushAxObj(L, obj, Tag.c_str());
                     return 1;
+                }
+            }
+            if constexpr (FallbackToFile) {
+                if (*strippedHash) {
+                    const std::string resolved = gclient::compat::ResolveConvertedAssetPath(strippedHash);
+                    if (ax::FileUtils::getInstance()->isFileExist(resolved)) {
+                        if (auto* obj = NodeT::create(resolved)) {
+                            pushAxObj(L, obj, Tag.c_str());
+                            return 1;
+                        }
+                    }
                 }
             }
         }
@@ -2278,13 +2330,13 @@ int hook_SpriteBatchNode_addChild(lua_State* L) {
 
 int hook_SpriteBatchNode_removeChild(lua_State* L) {
     auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
     auto* child = lb::getAxObject<ax::Node>(L, 2);
-    if (!self || !child) return 0;
-    const bool cleanup = (lua_gettop(L) >= 3) ? lb::optBool(L, 3, true) : true;
-    if (child->getParent() != self) {
+    if (!child || child->getParent() != self) {
         lua_settop(L, 1);
         return 1;
     }
+    const bool cleanup = (lua_gettop(L) >= 3) ? lb::optBool(L, 3, true) : true;
     if (auto* compatBatch = dynamic_cast<ax::GClientSpriteBatchNode*>(self)) {
         compatBatch->removeChild(child, cleanup);
     } else {
@@ -2334,6 +2386,144 @@ int hook_SpriteBatchNode_setTextureAtlas(lua_State* L) {
             gclient::diagnostics::LogLevel::Warn,
             "SpriteBatchNode",
             "Ignoring setTextureAtlas on non-compat ax::SpriteBatchNode");
+    }
+    lua_settop(L, 1);
+    return 1;
+}
+
+int hook_SpriteBatchNode_reserveCapacity(lua_State* L) {
+    auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
+    const ssize_t capacity = (std::max<ssize_t>)(
+        1, static_cast<ssize_t>(lb::optInt(L, 2, ax::GClientSpriteBatchNode::kDefaultCapacity)));
+    if (auto* compatBatch = dynamic_cast<ax::GClientSpriteBatchNode*>(self)) {
+        if (auto* atlas = compatBatch->getTextureAtlas()) {
+            if (capacity > static_cast<ssize_t>(atlas->getCapacity())) {
+                compatBatch->reserveCapacity(capacity);
+            }
+        }
+    } else if (auto* atlas = self->getTextureAtlas()) {
+        if (capacity > static_cast<ssize_t>(atlas->getCapacity())) {
+            self->reserveCapacity(capacity);
+        }
+    }
+    lua_settop(L, 1);
+    return 1;
+}
+
+int hook_SpriteBatchNode_increaseAtlasCapacity(lua_State* L) {
+    auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
+    if (auto* compatBatch = dynamic_cast<ax::GClientSpriteBatchNode*>(self)) {
+        if (compatBatch->getTextureAtlas()) {
+            compatBatch->increaseAtlasCapacity();
+        }
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    if (self->getTextureAtlas()) {
+        self->increaseAtlasCapacity();
+        lua_pushboolean(L, 1);
+    } else {
+        lua_pushboolean(L, 0);
+    }
+    return 1;
+}
+
+int hook_SpriteBatchNode_insertQuadFromSprite(lua_State* L) {
+    auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
+    auto* sprite = lb::getAxObject<ax::Sprite>(L, 2);
+    const ssize_t index = (lua_gettop(L) >= 3 && lua_isnumber(L, 3))
+        ? static_cast<ssize_t>(lua_tointeger(L, 3))
+        : -1;
+    if (auto* compatBatch = dynamic_cast<ax::GClientSpriteBatchNode*>(self)) {
+        auto* atlas = compatBatch->getTextureAtlas();
+        const bool inBounds = (index >= 0) && (!atlas || index < static_cast<ssize_t>(atlas->getCapacity()));
+        if (sprite && sprite != compatBatch && sprite->getParent() == nullptr && inBounds) {
+            compatBatch->addChild(sprite, sprite->getLocalZOrder(), sprite->getTag());
+        }
+        lua_settop(L, 1);
+        return 1;
+    }
+    auto* atlas = self->getTextureAtlas();
+    auto* batchTex = self->getTexture();
+    if (sprite && sprite != self && atlas &&
+        index >= 0 && index <= static_cast<ssize_t>(atlas->getTotalQuads()) &&
+        sprite->getTexture() && batchTex &&
+        sprite->getTexture()->getBackendTexture() != nullptr &&
+        sprite->getTexture()->getBackendTexture() == batchTex->getBackendTexture()) {
+        const bool needReparent = (sprite->getParent() != nullptr);
+        if (needReparent) {
+            sprite->retain();
+            sprite->removeFromParentAndCleanup(false);
+        }
+        self->insertQuadFromSprite(sprite, index);
+        if (needReparent) {
+            sprite->release();
+        }
+    }
+    lua_settop(L, 1);
+    return 1;
+}
+
+int hook_SpriteBatchNode_appendChild(lua_State* L) {
+    auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
+    auto* child = lb::getAxObject<ax::Node>(L, 2);
+    if (auto* compatBatch = dynamic_cast<ax::GClientSpriteBatchNode*>(self)) {
+        if (child && child != compatBatch && child->getParent() != compatBatch) {
+            const bool needReparent = (child->getParent() != nullptr);
+            if (needReparent) {
+                child->retain();
+                child->removeFromParentAndCleanup(false);
+            }
+            compatBatch->addChild(child, child->getLocalZOrder(), child->getTag());
+            if (needReparent) {
+                child->release();
+            }
+        }
+        lua_settop(L, 1);
+        return 1;
+    }
+    auto* sp = dynamic_cast<ax::Sprite*>(child);
+    auto* batchTex = self->getTexture();
+    if (sp && sp != self && self->getTextureAtlas() &&
+        sp->getTexture() && batchTex &&
+        sp->getTexture()->getBackendTexture() != nullptr &&
+        sp->getTexture()->getBackendTexture() == batchTex->getBackendTexture()) {
+        const bool needReparent = (sp->getParent() != nullptr);
+        if (needReparent) {
+            sp->retain();
+            sp->removeFromParentAndCleanup(false);
+        }
+        self->appendChild(sp);
+        if (needReparent) {
+            sp->release();
+        }
+    }
+    lua_settop(L, 1);
+    return 1;
+}
+
+int hook_SpriteBatchNode_removeSpriteFromAtlas(lua_State* L) {
+    auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
+    auto* child = lb::getAxObject<ax::Node>(L, 2);
+    if (auto* compatBatch = dynamic_cast<ax::GClientSpriteBatchNode*>(self)) {
+        if (child && child->getParent() == compatBatch) {
+            compatBatch->removeChild(child, true);
+        }
+        lua_settop(L, 1);
+        return 1;
+    }
+    auto* sp = dynamic_cast<ax::Sprite*>(child);
+    auto* atlas = self->getTextureAtlas();
+    if (sp && atlas && sp->getBatchNode() == self) {
+        const ssize_t atlasIdx = sp->getAtlasIndex();
+        if (atlasIdx >= 0 && atlasIdx < static_cast<ssize_t>(atlas->getTotalQuads())) {
+            self->removeSpriteFromAtlas(sp);
+        }
     }
     lua_settop(L, 1);
     return 1;
@@ -3672,6 +3862,8 @@ void RegisterAssetLoaderHooks(lua_State* L) {
         {"addSpriteFramesWithFile", hook_SpriteFrameCache_addSpriteFrames},
         {"addSpriteFramesWithBinary", hook_SpriteFrameCache_addSpriteFrames},
         {"removeSpriteFramesFromFile", hook_SpriteFrameCache_removeSpriteFramesFromFile},
+        {"getSpriteFrameByName", hook_SpriteFrameCache_getSpriteFrameByName},
+        {"spriteFrameByName", hook_SpriteFrameCache_getSpriteFrameByName},
     };
     static constexpr luaL_Reg kGuiReaderHooks[] = {
         {"widgetFromJsonFile", hook_GUIReader_widgetFromJsonFile},
@@ -3802,6 +3994,11 @@ void RegisterAssetLoaderHooks(lua_State* L) {
         {"reorderChild", hook_SpriteBatchNode_reorderChild},
         {"getTextureAtlas", hook_SpriteBatchNode_getTextureAtlas},
         {"setTextureAtlas", hook_SpriteBatchNode_setTextureAtlas},
+        {"reserveCapacity", hook_SpriteBatchNode_reserveCapacity},
+        {"increaseAtlasCapacity", hook_SpriteBatchNode_increaseAtlasCapacity},
+        {"insertQuadFromSprite", hook_SpriteBatchNode_insertQuadFromSprite},
+        {"appendChild", hook_SpriteBatchNode_appendChild},
+        {"removeSpriteFromAtlas", hook_SpriteBatchNode_removeSpriteFromAtlas},
     };
     static constexpr luaL_Reg kLoadingBarHooks[] = {{"loadTexture", hook_LoadingBar_loadTexture}};
     static constexpr luaL_Reg kLayoutBgHooks[]   = {{"setBackGroundImage", hook_Layout_setBackGroundImage}};
@@ -3836,6 +4033,32 @@ void RegisterAssetLoaderHooks(lua_State* L) {
     lua_pop(L, 1);
     lua_getglobal(L, "ax");
     if (lua_istable(L, -1)) {
+        lua_getfield(L, -1, "Sprite");
+        if (lua_istable(L, -1)) {
+            lua_pushcfunction(L, (hookCreateSpriteLike<ax::Sprite, "ax.Sprite">));
+            lua_setfield(L, -2, "create");
+            lua_pushcfunction(L, (hookCreateWithFrameNameLike<ax::Sprite, "ax.Sprite", true>));
+            lua_setfield(L, -2, "createWithSpriteFrameName");
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, -1, "SpriteFrameCache");
+        if (lua_istable(L, -1)) {
+            lua_pushcfunction(L, hook_SpriteFrameCache_addSpriteFrames);
+            lua_setfield(L, -2, "addSpriteFrames");
+            lua_pushcfunction(L, hook_SpriteFrameCache_addSpriteFrames);
+            lua_setfield(L, -2, "addSpriteFramesWithFile");
+            lua_pushcfunction(L, hook_SpriteFrameCache_addSpriteFrames);
+            lua_setfield(L, -2, "addSpriteFramesWithBinary");
+            lua_pushcfunction(L, hook_SpriteFrameCache_removeSpriteFramesFromFile);
+            lua_setfield(L, -2, "removeSpriteFramesFromFile");
+            lua_pushcfunction(L, hook_SpriteFrameCache_getSpriteFrameByName);
+            lua_setfield(L, -2, "getSpriteFrameByName");
+            lua_pushcfunction(L, hook_SpriteFrameCache_getSpriteFrameByName);
+            lua_setfield(L, -2, "spriteFrameByName");
+        }
+        lua_pop(L, 1);
+
         lua_getfield(L, -1, "SpriteBatchNode");
         if (lua_istable(L, -1)) {
             lua_pushcfunction(L, hook_SpriteBatchNode_create);
@@ -3844,6 +4067,19 @@ void RegisterAssetLoaderHooks(lua_State* L) {
             lua_setfield(L, -2, "createWithTexture");
             lua_pushcfunction(L, hook_SpriteBatchNode_new);
             lua_setfield(L, -2, "new");
+        }
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+
+    lua_getglobal(L, "axui");
+    if (lua_istable(L, -1)) {
+        lua_getfield(L, -1, "Scale9Sprite");
+        if (lua_istable(L, -1)) {
+            lua_pushcfunction(L, (hookCreateSpriteLike<ax::ui::Scale9Sprite, "axui.Scale9Sprite">));
+            lua_setfield(L, -2, "create");
+            lua_pushcfunction(L, (hookCreateWithFrameNameLike<ax::ui::Scale9Sprite, "axui.Scale9Sprite", false>));
+            lua_setfield(L, -2, "createWithSpriteFrameName");
         }
         lua_pop(L, 1);
     }

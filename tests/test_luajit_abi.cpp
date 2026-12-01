@@ -680,6 +680,10 @@ bool testLua226CompatShimSpriteBatchNodeAliasesAndOverloads() {
                 table.insert(ops, {"getTextureAtlas"})
                 return nil
             end,
+            setTextureAtlas = function(self, atlas)
+                table.insert(ops, {"setTextureAtlas", atlas ~= nil})
+                return self
+            end,
         })
         ax.TextureCache = makeIsClass("ax.TextureCache", "ax.Object", {
             getTextureForKey = function(self, key)
@@ -722,10 +726,13 @@ bool testLua226CompatShimSpriteBatchNodeAliasesAndOverloads() {
         b1:removeChild(child, true)
         b1:removeAllChildrenWithCleanup(true)
         assert(b1:addChild(nil) == b1, "addChild(nil) must return self")
+        assert(b1:addChild(b1) == b1, "addChild(self) must return self")
+        assert(b1:removeChild(nil) == b1, "removeChild(nil) must return self")
         b1:removeAllChildrenWithCleanup()
         b1:removeAllChildren()
         b1:setTexture(nil)
         assert(b1:getTextureAtlas() == nil, "getTextureAtlas() must return nil")
+        assert(b1:setTextureAtlas(nil) == b1, "setTextureAtlas(nil) must return self")
 
         local ops = __getBatchOps()
         assert(ops[1][1] == "create" and ops[1][2] == "gameImage/number/VIP.pvr.ccz")
@@ -738,15 +745,89 @@ bool testLua226CompatShimSpriteBatchNodeAliasesAndOverloads() {
         assert(ops[8][1] == "removeChild" and ops[8][3] == true)
         assert(ops[9][1] == "removeAllChildrenWithCleanup" and ops[9][2] == true)
         assert(ops[10][1] == "addChild" and ops[10][2] == false)
-        assert(ops[11][1] == "removeAllChildrenWithCleanup" and ops[11][2] == nil)
-        assert(ops[12][1] == "removeAllChildren" and ops[12][2] == nil)
-        assert(ops[13][1] == "setTexture" and ops[13][2] == false)
-        assert(ops[14][1] == "getTextureAtlas")
+        assert(ops[11][1] == "addChild" and ops[11][2] == true)
+        assert(ops[12][1] == "removeChild" and ops[12][2] == false)
+        assert(ops[13][1] == "removeAllChildrenWithCleanup" and ops[13][2] == nil)
+        assert(ops[14][1] == "removeAllChildren" and ops[14][2] == nil)
+        assert(ops[15][1] == "setTexture" and ops[15][2] == false)
+        assert(ops[16][1] == "getTextureAtlas")
+        assert(ops[17][1] == "setTextureAtlas" and ops[17][2] == false)
 
         assert(ax.TextureCache.textureForKey == ax.TextureCache.getTextureForKey)
         return "spritebatchnode_shim_verified"
     )LUA";
     return vm.evalExpectString(verifyScript, "spritebatchnode_shim_verified", "SpriteBatchNode Shim Error");
+}
+
+bool testLua226CompatShimSpriteFrameCacheAxmolAliases() {
+    ScopedLuaVm vm;
+    CHECK_ABI(vm.L != nullptr);
+
+    const char* setupMocks = R"LUA(
+        local reg = {}
+        local udMeta = {}
+        local function makeIsClass(typeName, baseTypeName, methods)
+            local mt = methods or {}
+            mt.__tolua_type = typeName
+            local baseMt = baseTypeName and reg[baseTypeName] or nil
+            mt.__base_mt = baseMt
+            mt.__index = function(obj, k)
+                if type(obj) == "userdata" then
+                    local cur = udMeta[obj]
+                    while cur do
+                        local v = rawget(cur, k)
+                        if v ~= nil then return v end
+                        cur = cur.__base_mt
+                    end
+                    return nil
+                end
+                local v = rawget(mt, k)
+                if v ~= nil then return v end
+                return baseMt and rawget(baseMt, k) or nil
+            end
+            reg[typeName] = mt
+            local cls = { [".isclass"] = true }
+            setmetatable(cls, mt)
+            return cls
+        end
+
+        local function newProxyOf(typeName)
+            local u = newproxy(true)
+            local um = getmetatable(u)
+            local mt = reg[typeName]
+            udMeta[u] = mt
+            um.__index = mt.__index
+            return u
+        end
+
+        ax = { Object = makeIsClass("ax.Object", nil, {}) }
+        -- Real Axmol v2.11.5 exposes getSpriteFrame on ax.SpriteFrameCache, NOT getSpriteFrameByName.
+        ax.SpriteFrameCache = makeIsClass("ax.SpriteFrameCache", "ax.Object", {
+            getSpriteFrame = function(self, name)
+                if type(self) ~= "userdata" then error("expected userdata self") end
+                return "frame:" .. tostring(name)
+            end,
+        })
+        local singleton = newProxyOf("ax.SpriteFrameCache")
+        ax.SpriteFrameCache.getInstance = function() return singleton end
+    )LUA";
+    CHECK_ABI(luaL_dostring(vm.L, setupMocks) == 0);
+    CHECK_ABI(gclient::compat::InstallLua226CompatShim(vm.L));
+
+    const char* verifyScript = R"LUA(
+        local sfc = CCSpriteFrameCache:sharedSpriteFrameCache()
+        assert(type(sfc) == "userdata")
+        assert(type(sfc.getSpriteFrameByName) == "function", "instance missing getSpriteFrameByName")
+        assert(type(sfc.spriteFrameByName) == "function", "instance missing spriteFrameByName")
+        assert(sfc:getSpriteFrameByName("VIP0.png") == "frame:VIP0.png")
+        assert(sfc:spriteFrameByName("VIP0.png") == "frame:VIP0.png")
+        assert(ax.SpriteFrameCache:getSpriteFrameByName("battle0.png") == "frame:battle0.png")
+        assert(ax.SpriteFrameCache:spriteFrameByName("zaixian0.png") == "frame:zaixian0.png")
+        assert(rawget(ax.SpriteFrameCache, "getSpriteFrameByName") ~= nil)
+        assert(rawget(ax.SpriteFrameCache, "spriteFrameByName") ~= nil)
+        return "spriteframecache_aliases_verified"
+    )LUA";
+    return vm.evalExpectString(verifyScript, "spriteframecache_aliases_verified", "SpriteFrameCache Alias Shim Error");
 }
 
 bool testWin32InProcessCrtHygiene() {
@@ -787,6 +868,7 @@ int main() {
     suite.run("04c_Lua226CompatShim_ToluaIsClassMetatable_And_SafeWidgetCast", testLua226CompatShimToluaIsClassAndSafeWidgetCast);
     suite.run("04d_Lua226CompatShim_CleanupBoolForwarding_NodeAndWidget", testLua226CompatShimCleanupBoolForwarding);
     suite.run("04e_Lua226CompatShim_SpriteBatchNode_Aliases_And_Overloads", testLua226CompatShimSpriteBatchNodeAliasesAndOverloads);
+    suite.run("04f_Lua226CompatShim_SpriteFrameCache_AxmolGetSpriteFrameAliases", testLua226CompatShimSpriteFrameCacheAxmolAliases);
     suite.run("05_Win32InProcess_Lua51Exports_And_ZeroLegacyCrtHygiene", testWin32InProcessCrtHygiene);
     return suite.finishWithBanner();
 }
