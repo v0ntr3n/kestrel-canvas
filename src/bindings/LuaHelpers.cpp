@@ -2206,8 +2206,12 @@ int hook_SpriteBatchNode_initWithFile(lua_State* L) {
 
 int hook_SpriteBatchNode_addChild(lua_State* L) {
     auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
     auto* child = lb::getAxObject<ax::Node>(L, 2);
-    if (!self || !child || child == self) return 0;
+    if (!child || child == self) {
+        lua_settop(L, 1);
+        return 1;
+    }
 
     const int top = lua_gettop(L);
     const int zOrder = (top >= 3 && lua_type(L, 3) == LUA_TNUMBER)
@@ -2308,6 +2312,28 @@ int hook_SpriteBatchNode_reorderChild(lua_State* L) {
     if (!self) return 0;
     if (child && child->getParent() == self && lua_isnumber(L, 3)) {
         self->reorderChild(child, static_cast<int>(lua_tointeger(L, 3)));
+    }
+    lua_settop(L, 1);
+    return 1;
+}
+
+int hook_SpriteBatchNode_getTextureAtlas(lua_State* L) {
+    auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
+    // GClientSpriteBatchNode delegates rendering directly to ax::Node without atlas quads,
+    // and ax.TextureAtlas is unregistered in tolua++; returning nil avoids corrupting _luaID.
+    lua_pushnil(L);
+    return 1;
+}
+
+int hook_SpriteBatchNode_setTextureAtlas(lua_State* L) {
+    auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
+    if (!dynamic_cast<ax::GClientSpriteBatchNode*>(self)) {
+        gclient::diagnostics::CrashAndTelemetry::log(
+            gclient::diagnostics::LogLevel::Warn,
+            "SpriteBatchNode",
+            "Ignoring setTextureAtlas on non-compat ax::SpriteBatchNode");
     }
     lua_settop(L, 1);
     return 1;
@@ -3774,6 +3800,8 @@ void RegisterAssetLoaderHooks(lua_State* L) {
         {"removeAllChildrenWithCleanup", hook_SpriteBatchNode_removeAllChildrenWithCleanup},
         {"removeAllChildren", hook_SpriteBatchNode_removeAllChildrenWithCleanup},
         {"reorderChild", hook_SpriteBatchNode_reorderChild},
+        {"getTextureAtlas", hook_SpriteBatchNode_getTextureAtlas},
+        {"setTextureAtlas", hook_SpriteBatchNode_setTextureAtlas},
     };
     static constexpr luaL_Reg kLoadingBarHooks[] = {{"loadTexture", hook_LoadingBar_loadTexture}};
     static constexpr luaL_Reg kLayoutBgHooks[]   = {{"setBackGroundImage", hook_Layout_setBackGroundImage}};

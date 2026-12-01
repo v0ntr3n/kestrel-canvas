@@ -672,6 +672,14 @@ bool testLua226CompatShimSpriteBatchNodeAliasesAndOverloads() {
                 table.insert(ops, {"removeAllChildren", cleanup})
                 return self
             end,
+            setTexture = function(self, tex)
+                table.insert(ops, {"setTexture", tex ~= nil})
+                return self
+            end,
+            getTextureAtlas = function(self)
+                table.insert(ops, {"getTextureAtlas"})
+                return nil
+            end,
         })
         ax.TextureCache = makeIsClass("ax.TextureCache", "ax.Object", {
             getTextureForKey = function(self, key)
@@ -713,6 +721,11 @@ bool testLua226CompatShimSpriteBatchNodeAliasesAndOverloads() {
         b1:reorderChild(child, 9)
         b1:removeChild(child, true)
         b1:removeAllChildrenWithCleanup(true)
+        assert(b1:addChild(nil) == b1, "addChild(nil) must return self")
+        b1:removeAllChildrenWithCleanup()
+        b1:removeAllChildren()
+        b1:setTexture(nil)
+        assert(b1:getTextureAtlas() == nil, "getTextureAtlas() must return nil")
 
         local ops = __getBatchOps()
         assert(ops[1][1] == "create" and ops[1][2] == "gameImage/number/VIP.pvr.ccz")
@@ -724,6 +737,11 @@ bool testLua226CompatShimSpriteBatchNodeAliasesAndOverloads() {
         assert(ops[7][1] == "reorderChild" and ops[7][3] == 9)
         assert(ops[8][1] == "removeChild" and ops[8][3] == true)
         assert(ops[9][1] == "removeAllChildrenWithCleanup" and ops[9][2] == true)
+        assert(ops[10][1] == "addChild" and ops[10][2] == false)
+        assert(ops[11][1] == "removeAllChildrenWithCleanup" and ops[11][2] == nil)
+        assert(ops[12][1] == "removeAllChildren" and ops[12][2] == nil)
+        assert(ops[13][1] == "setTexture" and ops[13][2] == false)
+        assert(ops[14][1] == "getTextureAtlas")
 
         assert(ax.TextureCache.textureForKey == ax.TextureCache.getTextureForKey)
         return "spritebatchnode_shim_verified"
