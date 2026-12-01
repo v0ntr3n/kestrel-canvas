@@ -2439,7 +2439,10 @@ int hook_SpriteBatchNode_insertQuadFromSprite(lua_State* L) {
         : -1;
     if (auto* compatBatch = dynamic_cast<ax::GClientSpriteBatchNode*>(self)) {
         auto* atlas = compatBatch->getTextureAtlas();
-        const bool inBounds = (index >= 0) && (!atlas || index < static_cast<ssize_t>(atlas->getCapacity()));
+        const ssize_t cap = atlas
+            ? static_cast<ssize_t>(atlas->getCapacity())
+            : ax::GClientSpriteBatchNode::kDefaultCapacity;
+        const bool inBounds = (index >= 0 && index < cap);
         if (sprite && static_cast<const ax::Node*>(sprite) != static_cast<const ax::Node*>(compatBatch) &&
             sprite->getParent() == nullptr && inBounds) {
             compatBatch->addChild(sprite, sprite->getLocalZOrder(), sprite->getTag());
@@ -2524,6 +2527,225 @@ int hook_SpriteBatchNode_removeSpriteFromAtlas(lua_State* L) {
         const ssize_t atlasIdx = sp->getAtlasIndex();
         if (atlasIdx >= 0 && atlasIdx < static_cast<ssize_t>(atlas->getTotalQuads())) {
             self->removeSpriteFromAtlas(sp);
+        }
+    }
+    lua_settop(L, 1);
+    return 1;
+}
+
+ssize_t safeEdgeAtlasIndex(ax::Sprite* sprite, bool lowest) {
+    ax::Sprite* cur = sprite;
+    while (cur) {
+        const auto& children = cur->getChildren();
+        if (children.empty()) {
+            return cur->getAtlasIndex();
+        }
+        ax::Node* edge = lowest ? children.front() : children.back();
+        auto* next = dynamic_cast<ax::Sprite*>(edge);
+        if (!next) {
+            return cur->getAtlasIndex();
+        }
+        cur = next;
+    }
+    return -1;
+}
+
+ssize_t safeRebuildIndexCountOnly(ax::Sprite* parent, ssize_t index) {
+    if (!parent) return index;
+    const auto& children = parent->getChildren();
+    for (const auto& child : children) {
+        if (auto* sp = dynamic_cast<ax::Sprite*>(child)) {
+            if (sp->getLocalZOrder() < 0) {
+                index = safeRebuildIndexCountOnly(sp, index);
+            }
+        }
+    }
+    index++;
+    for (const auto& child : children) {
+        if (auto* sp = dynamic_cast<ax::Sprite*>(child)) {
+            if (sp->getLocalZOrder() >= 0) {
+                index = safeRebuildIndexCountOnly(sp, index);
+            }
+        }
+    }
+    return index;
+}
+
+bool allDescendantsAreSprites(const ax::Node* node) {
+    if (!node) return false;
+    for (const auto* child : node->getChildren()) {
+        if (!dynamic_cast<const ax::Sprite*>(child) || !allDescendantsAreSprites(child)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int hook_SpriteBatchNode_removeChildAtIndex(lua_State* L) {
+    auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
+    const ssize_t idx = (lua_gettop(L) >= 2 && lua_isnumber(L, 2))
+        ? static_cast<ssize_t>(lua_tointeger(L, 2))
+        : -1;
+    const bool doCleanup = (lua_gettop(L) >= 3) ? lb::optBool(L, 3, true) : true;
+    const auto& children = self->getChildren();
+    if (idx >= 0 && idx < children.size()) {
+        ax::Node* child = children.at(idx);
+        if (auto* compatBatch = dynamic_cast<ax::GClientSpriteBatchNode*>(self)) {
+            compatBatch->removeChild(child, doCleanup);
+        } else if (self->getTextureAtlas() != nullptr) {
+            if (auto* sp = dynamic_cast<ax::Sprite*>(child)) {
+                if (sp->getBatchNode() == self) {
+                    self->removeChild(sp, doCleanup);
+                }
+            }
+        }
+    }
+    lua_settop(L, 1);
+    return 1;
+}
+
+int hook_SpriteBatchNode_atlasIndexForChild(lua_State* L) {
+    auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
+    auto* sprite = lb::getAxObject<ax::Sprite>(L, 2);
+    const int nZ = (lua_gettop(L) >= 3 && lua_isnumber(L, 3))
+        ? static_cast<int>(lua_tointeger(L, 3))
+        : 0;
+    if (!sprite) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    if (dynamic_cast<ax::GClientSpriteBatchNode*>(self)) {
+        ssize_t safeIdx = 0;
+        if (sprite->getParent() == self) {
+            const ssize_t found = self->getChildren().getIndex(sprite);
+            if (found >= 0) safeIdx = found;
+        }
+        lua_pushinteger(L, static_cast<lua_Integer>(safeIdx));
+        return 1;
+    }
+    if (sprite->getParent() != self || self->getTextureAtlas() == nullptr) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    for (const auto* sibling : self->getChildren()) {
+        if (!dynamic_cast<const ax::Sprite*>(sibling)) {
+            lua_pushinteger(L, 0);
+            return 1;
+        }
+    }
+    lua_pushinteger(L, static_cast<lua_Integer>(self->atlasIndexForChild(sprite, nZ)));
+    return 1;
+}
+
+int hook_SpriteBatchNode_lowestAtlasIndexInChild(lua_State* L) {
+    auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
+    auto* sprite = lb::getAxObject<ax::Sprite>(L, 2);
+    if (!sprite) {
+        lua_pushinteger(L, -1);
+        return 1;
+    }
+    if (!dynamic_cast<ax::GClientSpriteBatchNode*>(self) && self->getTextureAtlas() == nullptr) {
+        lua_pushinteger(L, -1);
+        return 1;
+    }
+    lua_pushinteger(L, static_cast<lua_Integer>(safeEdgeAtlasIndex(sprite, true)));
+    return 1;
+}
+
+int hook_SpriteBatchNode_highestAtlasIndexInChild(lua_State* L) {
+    auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
+    auto* sprite = lb::getAxObject<ax::Sprite>(L, 2);
+    if (!sprite) {
+        lua_pushinteger(L, -1);
+        return 1;
+    }
+    if (!dynamic_cast<ax::GClientSpriteBatchNode*>(self) && self->getTextureAtlas() == nullptr) {
+        lua_pushinteger(L, -1);
+        return 1;
+    }
+    lua_pushinteger(L, static_cast<lua_Integer>(safeEdgeAtlasIndex(sprite, false)));
+    return 1;
+}
+
+int hook_SpriteBatchNode_rebuildIndexInOrder(lua_State* L) {
+    auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
+    auto* parent = lb::getAxObject<ax::Sprite>(L, 2);
+    const ssize_t index = (lua_gettop(L) >= 3 && lua_isnumber(L, 3))
+        ? static_cast<ssize_t>(lua_tointeger(L, 3))
+        : 0;
+    if (!parent || index < 0) {
+        lua_pushinteger(L, static_cast<lua_Integer>(index));
+        return 1;
+    }
+    if (dynamic_cast<ax::GClientSpriteBatchNode*>(self)) {
+        lua_pushinteger(L, static_cast<lua_Integer>(safeRebuildIndexCountOnly(parent, index)));
+        return 1;
+    }
+    if (self->getTextureAtlas() != nullptr &&
+        index < self->getChildren().size() &&
+        allDescendantsAreSprites(parent)) {
+        lua_pushinteger(L, static_cast<lua_Integer>(self->rebuildIndexInOrder(parent, index)));
+        return 1;
+    }
+    lua_pushinteger(L, static_cast<lua_Integer>(index));
+    return 1;
+}
+
+int hook_SpriteBatchNode_addSpriteWithoutQuad(lua_State* L) {
+    auto* self = lb::getAxObject<ax::SpriteBatchNode>(L, 1);
+    if (!self) return 0;
+    auto* child = lb::getAxObject<ax::Sprite>(L, 2);
+    const int z = lb::optInt(L, 3, 0);
+    const int aTag = lb::optInt(L, 4, 0);
+    if (!child || static_cast<const ax::Node*>(child) == static_cast<const ax::Node*>(self)) {
+        lua_settop(L, 1);
+        return 1;
+    }
+    if (auto* compatBatch = dynamic_cast<ax::GClientSpriteBatchNode*>(self)) {
+        if (child->getParent() == compatBatch) {
+            compatBatch->reorderChild(child, z);
+            if (lua_gettop(L) >= 4 && lua_isnumber(L, 4)) {
+                child->setTag(aTag);
+            }
+        } else {
+            const bool needReparent = (child->getParent() != nullptr);
+            if (needReparent) {
+                child->retain();
+                child->removeFromParentAndCleanup(false);
+            }
+            compatBatch->addChild(child, z, aTag);
+            if (needReparent) {
+                child->release();
+            }
+        }
+        lua_settop(L, 1);
+        return 1;
+    }
+    auto* batchTex = self->getTexture();
+    if (self->getTextureAtlas() != nullptr &&
+        child->getTexture() && batchTex &&
+        child->getTexture()->getBackendTexture() != nullptr &&
+        child->getTexture()->getBackendTexture() == batchTex->getBackendTexture()) {
+        if (child->getParent() == self) {
+            self->reorderChild(child, z);
+            if (lua_gettop(L) >= 4 && lua_isnumber(L, 4)) {
+                child->setTag(aTag);
+            }
+        } else {
+            const bool needReparent = (child->getParent() != nullptr);
+            if (needReparent) {
+                child->retain();
+                child->removeFromParentAndCleanup(false);
+            }
+            self->addSpriteWithoutQuad(child, z, aTag);
+            if (needReparent) {
+                child->release();
+            }
         }
     }
     lua_settop(L, 1);
@@ -4017,6 +4239,12 @@ void RegisterAssetLoaderHooks(lua_State* L) {
         {"insertQuadFromSprite", hook_SpriteBatchNode_insertQuadFromSprite},
         {"appendChild", hook_SpriteBatchNode_appendChild},
         {"removeSpriteFromAtlas", hook_SpriteBatchNode_removeSpriteFromAtlas},
+        {"removeChildAtIndex", hook_SpriteBatchNode_removeChildAtIndex},
+        {"atlasIndexForChild", hook_SpriteBatchNode_atlasIndexForChild},
+        {"lowestAtlasIndexInChild", hook_SpriteBatchNode_lowestAtlasIndexInChild},
+        {"highestAtlasIndexInChild", hook_SpriteBatchNode_highestAtlasIndexInChild},
+        {"rebuildIndexInOrder", hook_SpriteBatchNode_rebuildIndexInOrder},
+        {"addSpriteWithoutQuad", hook_SpriteBatchNode_addSpriteWithoutQuad},
     };
     static constexpr luaL_Reg kLoadingBarHooks[] = {{"loadTexture", hook_LoadingBar_loadTexture}};
     static constexpr luaL_Reg kLayoutBgHooks[]   = {{"setBackGroundImage", hook_Layout_setBackGroundImage}};
