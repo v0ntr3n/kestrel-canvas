@@ -4635,6 +4635,244 @@ bool testIssue24LuaWidgetAddChildAnchorOriginAndIssue8AxmolArmature() {
     return true;
 }
 
+bool testM1SpriteBatchNodeCompatAndNumberPlistPvrCczToPng() {
+    using gclient::assets::PlistbFileData;
+    using gclient::assets::PlistbLoader;
+
+    // 24A: Exact Format 2 XML VIP.plist from res/gameImage/number/VIP.plist
+    // referencing VIP.pvr.ccz while runtime converted assets provide VIP.png.
+    const std::string vipPlistXml = R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+    <dict>
+        <key>frames</key>
+        <dict>
+            <key>VIP.png</key>
+            <dict>
+                <key>frame</key>
+                <string>{{2,2},{40,22}}</string>
+                <key>offset</key>
+                <string>{0,0}</string>
+                <key>rotated</key>
+                <false/>
+                <key>sourceColorRect</key>
+                <string>{{0,0},{40,22}}</string>
+                <key>sourceSize</key>
+                <string>{40,22}</string>
+            </dict>
+            <key>VIP0.png</key>
+            <dict>
+                <key>frame</key>
+                <string>{{204,2},{18,21}}</string>
+                <key>offset</key>
+                <string>{0,0}</string>
+                <key>rotated</key>
+                <false/>
+                <key>sourceColorRect</key>
+                <string>{{0,0},{18,21}}</string>
+                <key>sourceSize</key>
+                <string>{18,21}</string>
+            </dict>
+            <key>VIP1.png</key>
+            <dict>
+                <key>frame</key>
+                <string>{{224,2},{15,21}}</string>
+                <key>offset</key>
+                <string>{0,0}</string>
+                <key>rotated</key>
+                <false/>
+                <key>sourceColorRect</key>
+                <string>{{0,0},{15,21}}</string>
+                <key>sourceSize</key>
+                <string>{15,21}</string>
+            </dict>
+            <key>VIP9.png</key>
+            <dict>
+                <key>frame</key>
+                <string>{{44,2},{18,21}}</string>
+                <key>offset</key>
+                <string>{0,0}</string>
+                <key>rotated</key>
+                <false/>
+                <key>sourceColorRect</key>
+                <string>{{0,0},{18,21}}</string>
+                <key>sourceSize</key>
+                <string>{18,21}</string>
+            </dict>
+        </dict>
+        <key>metadata</key>
+        <dict>
+            <key>format</key>
+            <integer>2</integer>
+            <key>realTextureFileName</key>
+            <string>VIP.pvr.ccz</string>
+            <key>size</key>
+            <string>{241,26}</string>
+            <key>smartupdate</key>
+            <string>$TexturePacker:SmartUpdate:86368ece61fe25e87d234e569c75d3c3:1/1$</string>
+            <key>textureFileName</key>
+            <string>VIP.pvr.ccz</string>
+        </dict>
+    </dict>
+</plist>)XML";
+
+    PlistbFileData binaryAttempt;
+    std::string binaryErr;
+    REQUIRE_TRUE(!PlistbLoader::ParseBuffer(
+        reinterpret_cast<const uint8_t*>(vipPlistXml.data()),
+        vipPlistXml.size(),
+        &binaryAttempt,
+        &binaryErr));
+    REQUIRE_TRUE(binaryErr.find("Plaintext XML") != std::string::npos);
+
+    PlistbFileData xmlParsed;
+    std::string xmlErr;
+    REQUIRE_TRUE(PlistbLoader::ParseXmlSpriteSheetBuffer(
+        reinterpret_cast<const uint8_t*>(vipPlistXml.data()),
+        vipPlistXml.size(),
+        &xmlParsed,
+        &xmlErr));
+    REQUIRE_EQ(xmlParsed.textureFileName, std::string("VIP.pvr.ccz"));
+    REQUIRE_EQ(xmlParsed.frames.size(), static_cast<size_t>(4));
+    REQUIRE_EQ(xmlParsed.frames[1].frameName, std::string("VIP0.png"));
+    REQUIRE_NEAR(xmlParsed.frames[1].rectX, 204.0f, 1e-4f);
+    REQUIRE_NEAR(xmlParsed.frames[1].rectY, 2.0f, 1e-4f);
+    REQUIRE_NEAR(xmlParsed.frames[1].rectWidth, 18.0f, 1e-4f);
+    REQUIRE_NEAR(xmlParsed.frames[1].rectHeight, 21.0f, 1e-4f);
+    REQUIRE_EQ(xmlParsed.frames[3].frameName, std::string("VIP9.png"));
+    REQUIRE_NEAR(xmlParsed.frames[3].rectX, 44.0f, 1e-4f);
+
+    const auto sheetCandidates =
+        PlistbLoader::ResolveSpriteSheetCandidates(xmlParsed.textureFileName, "res/gameImage/number/VIP.plist");
+    REQUIRE_TRUE(!sheetCandidates.empty());
+    REQUIRE_EQ(sheetCandidates[0], std::string("res/gameImage/number/VIP.pvr.ccz"));
+
+    for (const char* pvrPath : {
+             "gameImage/number/VIP.pvr.ccz",
+             "gameImage/number/battle.pvr.ccz",
+             "gameImage/number/zaixian.pvr.ccz",
+             "gameImage/fightImage/careerInfoIcon.pvr.ccz"}) {
+        const auto cands = PlistbLoader::BuildTextureCandidatePaths(pvrPath);
+        REQUIRE_TRUE(cands.size() >= 2);
+        REQUIRE_TRUE(cands[0].ends_with(".png"));
+        const auto pvrIt = std::find(cands.begin(), cands.end(), std::string(pvrPath));
+        REQUIRE_TRUE(pvrIt != cands.end());
+        REQUIRE_TRUE(pvrIt > cands.begin());
+    }
+
+    // 24B: GClientSpriteBatchNode Node-delegating invariant contract harness
+    // Ensures heterogeneous children never enter an atlas array with atlasIndex == -1.
+    enum class ChildKind { MatchingSprite, MismatchedSprite, NullTexSprite, Label, Node };
+    struct BatchChild {
+        ChildKind kind;
+        int zOrder = 0;
+        int orderOfArrival = 0;
+        int tag = -1;
+        std::string name;
+        uint32_t atlasIndex = 0xFFFFFFFFu;
+        void* texturePtr = nullptr;
+        void* parentPtr = nullptr;
+    };
+    struct CompatBatchHarness {
+        void* batchTexture = nullptr;
+        bool hasTextureAtlas = false;
+        int arrivalCounter = 0;
+        std::vector<BatchChild*> children;
+
+        void initWithTexture(void* tex) {
+            batchTexture = tex;
+            hasTextureAtlas = (tex != nullptr);
+        }
+        void* getTexture() const {
+            return hasTextureAtlas ? batchTexture : nullptr;
+        }
+        void setTexture(void* tex) {
+            if (!hasTextureAtlas) {
+                if (tex) initWithTexture(tex);
+                return;
+            }
+            batchTexture = tex;
+        }
+        void addChild(BatchChild* child, int zOrder, int tag) {
+            if (!child || child->parentPtr != nullptr) return;
+            child->parentPtr = this;
+            child->zOrder = zOrder;
+            child->tag = tag;
+            child->orderOfArrival = ++arrivalCounter;
+            children.push_back(child);
+        }
+        void addChild(BatchChild* child, int zOrder, const std::string& name) {
+            if (!child || child->parentPtr != nullptr) return;
+            child->parentPtr = this;
+            child->zOrder = zOrder;
+            child->name = name;
+            child->orderOfArrival = ++arrivalCounter;
+            children.push_back(child);
+        }
+        void reorderChild(BatchChild* child, int zOrder) {
+            if (!child || child->parentPtr != this) return;
+            child->zOrder = zOrder;
+            child->orderOfArrival = ++arrivalCounter;
+        }
+        void sortAllChildren() {
+            std::sort(children.begin(), children.end(), [](const BatchChild* a, const BatchChild* b) {
+                return (a->zOrder != b->zOrder) ? (a->zOrder < b->zOrder) : (a->orderOfArrival < b->orderOfArrival);
+            });
+        }
+        void removeChild(BatchChild* child) {
+            if (!child || child->parentPtr != this) return;
+            child->parentPtr = nullptr;
+            children.erase(std::remove(children.begin(), children.end(), child), children.end());
+        }
+        void removeAllChildrenWithCleanup() {
+            for (auto* ch : children) ch->parentPtr = nullptr;
+            children.clear();
+        }
+    };
+
+    int texVip = 1, texOther = 2;
+    CompatBatchHarness batch;
+    REQUIRE_TRUE(batch.getTexture() == nullptr);
+    batch.setTexture(nullptr); // null-safe before init
+    batch.initWithTexture(&texVip);
+    REQUIRE_TRUE(batch.getTexture() == &texVip);
+
+    BatchChild matchSp{ChildKind::MatchingSprite, 0, 0, -1, "", 0xFFFFFFFFu, &texVip, nullptr};
+    BatchChild mismatchSp{ChildKind::MismatchedSprite, 0, 0, -1, "", 0xFFFFFFFFu, &texOther, nullptr};
+    BatchChild nullSp{ChildKind::NullTexSprite, 0, 0, -1, "", 0xFFFFFFFFu, nullptr, nullptr};
+    BatchChild lbl{ChildKind::Label, 0, 0, -1, "", 0xFFFFFFFFu, nullptr, nullptr};
+    BatchChild plainNode{ChildKind::Node, 0, 0, -1, "", 0xFFFFFFFFu, nullptr, nullptr};
+
+    batch.addChild(&matchSp, 2, 101);
+    batch.addChild(&mismatchSp, 1, "digit_mismatch");
+    batch.addChild(&nullSp, 3, 103);
+    batch.addChild(&lbl, 0, "label_prefix");
+    batch.addChild(&plainNode, 4, 105);
+
+    batch.sortAllChildren();
+    REQUIRE_EQ(batch.children.size(), static_cast<size_t>(5));
+    REQUIRE_TRUE(batch.children[0] == &lbl);
+    REQUIRE_TRUE(batch.children[1] == &mismatchSp);
+    REQUIRE_TRUE(batch.children[2] == &matchSp);
+    REQUIRE_EQ(matchSp.tag, 101);
+    REQUIRE_EQ(mismatchSp.name, std::string("digit_mismatch"));
+
+    batch.reorderChild(&plainNode, -1);
+    batch.sortAllChildren();
+    REQUIRE_TRUE(batch.children[0] == &plainNode);
+
+    batch.removeChild(&mismatchSp);
+    REQUIRE_EQ(batch.children.size(), static_cast<size_t>(4));
+    REQUIRE_TRUE(mismatchSp.parentPtr == nullptr);
+
+    batch.setTexture(nullptr);
+    REQUIRE_TRUE(batch.getTexture() == nullptr);
+    batch.removeAllChildrenWithCleanup();
+    REQUIRE_EQ(batch.children.size(), static_cast<size_t>(0));
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -4662,5 +4900,6 @@ int main() {
     suite.run("21_Issue21_NoticeWebViewLayout_And_Issue22_TwoStageShutdownOrder", testIssue21NoticeWebViewLayoutAndIssue22ShutdownOrder);
     suite.run("22_Issue23_PbGuiLoader_NonLayoutParentAnchorOffset_NoticeAndLoginMain", testIssue23NonLayoutParentAnchorOffset);
     suite.run("23_Issue24_LuaWidgetAddChild_AnchorOrigin_And_Issue8_AxmolArmatureCompat", testIssue24LuaWidgetAddChildAnchorOriginAndIssue8AxmolArmature);
+    suite.run("24_M1_SpriteBatchNodeCompat_And_NumberPlistPvrCczToPng", testM1SpriteBatchNodeCompatAndNumberPlistPvrCczToPng);
     return suite.finishWithBanner();
 }

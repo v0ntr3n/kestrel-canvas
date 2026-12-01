@@ -48,7 +48,47 @@ using CCObject             = ax::Object;
 using CCNode               = ax::Node;
 using CCNodeRGBA           = ax::Node;
 using CCSprite             = ax::Sprite;
-using CCSpriteBatchNode    = ax::SpriteBatchNode;
+
+class GClientSpriteBatchNode : public ax::SpriteBatchNode {
+public:
+    static constexpr ssize_t kDefaultCapacity = 29;
+
+    GClientSpriteBatchNode();
+    ~GClientSpriteBatchNode() override = default;
+
+    static GClientSpriteBatchNode* create();
+    static GClientSpriteBatchNode* create(std::string_view fileImage,
+                                          ssize_t capacity = kDefaultCapacity);
+    static GClientSpriteBatchNode* createWithTexture(ax::Texture2D* tex,
+                                                     ssize_t capacity = kDefaultCapacity);
+
+    bool init() override;
+    bool initWithTexture(ax::Texture2D* tex, ssize_t capacity = kDefaultCapacity);
+    bool initWithFile(std::string_view fileImage, ssize_t capacity = kDefaultCapacity);
+
+    ax::Texture2D* getTexture() const override;
+    void setTexture(ax::Texture2D* texture) override;
+    void setBlendFunc(const ax::BlendFunc& blendFunc) override;
+    const ax::BlendFunc& getBlendFunc() const override;
+
+    using ax::Node::visit;
+    void visit(ax::Renderer* renderer, const ax::Mat4& parentTransform, uint32_t parentFlags) override;
+    using ax::Node::draw;
+    void draw(ax::Renderer* renderer, const ax::Mat4& transform, uint32_t flags) override;
+    void sortAllChildren() override;
+
+    using ax::Node::addChild;
+    void addChild(ax::Node* child, int zOrder, int tag) override;
+    void addChild(ax::Node* child, int zOrder, std::string_view name) override;
+    void reorderChild(ax::Node* child, int zOrder) override;
+    void removeChild(ax::Node* child, bool cleanup = true) override;
+    void removeAllChildrenWithCleanup(bool cleanup) override;
+
+    bool setProgramState(ax::backend::ProgramState* programState, bool ownPS = false) override;
+    std::string getDescription() const override;
+};
+
+using CCSpriteBatchNode    = GClientSpriteBatchNode;
 using CCSpriteFrame        = ax::SpriteFrame;
 using CCSpriteFrameCache   = ax::SpriteFrameCache;
 using CCTexture2D          = ax::Texture2D;

@@ -1,5 +1,6 @@
 #include "compat/Axmol226Compat.h"
 #include "assets/BtDecryptHook.h"
+#include "assets/PlistbLoader.h"
 #include "common/KestrelBinaryReader.h"
 #include "diagnostics/CrashAndTelemetry.h"
 
@@ -108,6 +109,164 @@ CCDictionary* CCDictionary::createWithContentsOfFile(const char* fileName) {
         if (auto* obj = valueToCompatObject(v)) dict->setObject(obj, k);
     }
     return dict;
+}
+
+namespace {
+
+ax::Texture2D* resolveWhiteFallbackTexture() {
+    auto* dir = ax::Director::getInstance();
+    auto* tc  = dir ? dir->getTextureCache() : nullptr;
+    return tc ? tc->getWhiteTexture() : nullptr;
+}
+
+ax::Texture2D* resolveBatchTexturePath(std::string_view fileImage) {
+    if (fileImage.empty()) return nullptr;
+    auto* dir = ax::Director::getInstance();
+    auto* tc  = dir ? dir->getTextureCache() : nullptr;
+    auto* fu  = ax::FileUtils::getInstance();
+    if (!tc || !fu) return nullptr;
+    for (const auto& cand : gclient::assets::PlistbLoader::BuildTextureCandidatePaths(std::string(fileImage))) {
+        const std::string resolved = gclient::compat::ResolveConvertedAssetPath(cand);
+        if (fu->isFileExist(resolved)) {
+            if (ax::Texture2D* tex = tc->addImage(resolved)) {
+                return tex;
+            }
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+GClientSpriteBatchNode::GClientSpriteBatchNode() {
+    _blendFunc = ax::BlendFunc::ALPHA_PREMULTIPLIED;
+}
+
+GClientSpriteBatchNode* GClientSpriteBatchNode::create() {
+    auto* ret = new GClientSpriteBatchNode();
+    if (ret->init()) {
+        ret->autorelease();
+        return ret;
+    }
+    delete ret;
+    return nullptr;
+}
+
+GClientSpriteBatchNode* GClientSpriteBatchNode::create(std::string_view fileImage, ssize_t capacity) {
+    auto* ret = new GClientSpriteBatchNode();
+    if (ret->initWithFile(fileImage, capacity)) {
+        ret->autorelease();
+        return ret;
+    }
+    delete ret;
+    return nullptr;
+}
+
+GClientSpriteBatchNode* GClientSpriteBatchNode::createWithTexture(ax::Texture2D* tex, ssize_t capacity) {
+    auto* ret = new GClientSpriteBatchNode();
+    if (ret->initWithTexture(tex, capacity)) {
+        ret->autorelease();
+        return ret;
+    }
+    delete ret;
+    return nullptr;
+}
+
+bool GClientSpriteBatchNode::init() {
+    ax::Texture2D* whiteTex = resolveWhiteFallbackTexture();
+    if (!whiteTex) {
+        auto* fallback = new ax::Texture2D();
+        fallback->autorelease();
+        whiteTex = fallback;
+    }
+    return initWithTexture(whiteTex, kDefaultCapacity);
+}
+
+bool GClientSpriteBatchNode::initWithTexture(ax::Texture2D* tex, ssize_t capacity) {
+    ax::Texture2D* effectiveTex = tex ? tex : resolveWhiteFallbackTexture();
+    if (!effectiveTex) return false;
+    const ssize_t safeCap = (capacity <= 0) ? kDefaultCapacity : capacity;
+    if (_textureAtlas) {
+        AX_SAFE_RELEASE_NULL(_textureAtlas);
+    }
+    return ax::SpriteBatchNode::initWithTexture(effectiveTex, safeCap);
+}
+
+bool GClientSpriteBatchNode::initWithFile(std::string_view fileImage, ssize_t capacity) {
+    ax::Texture2D* tex = resolveBatchTexturePath(fileImage);
+    if (!tex) tex = resolveWhiteFallbackTexture();
+    return initWithTexture(tex, capacity);
+}
+
+ax::Texture2D* GClientSpriteBatchNode::getTexture() const {
+    return _textureAtlas ? _textureAtlas->getTexture() : nullptr;
+}
+
+void GClientSpriteBatchNode::setTexture(ax::Texture2D* texture) {
+    if (!_textureAtlas) {
+        if (texture) (void)initWithTexture(texture, kDefaultCapacity);
+        return;
+    }
+    if (!texture) {
+        _textureAtlas->setTexture(nullptr);
+        return;
+    }
+    ax::SpriteBatchNode::setTexture(texture);
+}
+
+void GClientSpriteBatchNode::setBlendFunc(const ax::BlendFunc& blendFunc) {
+    ax::SpriteBatchNode::setBlendFunc(blendFunc);
+}
+
+const ax::BlendFunc& GClientSpriteBatchNode::getBlendFunc() const {
+    return ax::SpriteBatchNode::getBlendFunc();
+}
+
+void GClientSpriteBatchNode::visit(ax::Renderer* renderer, const ax::Mat4& parentTransform, uint32_t parentFlags) {
+    ax::Node::visit(renderer, parentTransform, parentFlags);
+}
+
+void GClientSpriteBatchNode::draw(ax::Renderer* /*renderer*/, const ax::Mat4& /*transform*/, uint32_t /*flags*/) {
+    // Children visit and draw individually via ax::Node::visit and are auto-batched by ax::Renderer.
+}
+
+void GClientSpriteBatchNode::sortAllChildren() {
+    ax::Node::sortAllChildren();
+}
+
+void GClientSpriteBatchNode::addChild(ax::Node* child, int zOrder, int tag) {
+    if (!child || child == this) return;
+    ax::Node::addChild(child, zOrder, tag);
+}
+
+void GClientSpriteBatchNode::addChild(ax::Node* child, int zOrder, std::string_view name) {
+    if (!child || child == this) return;
+    ax::Node::addChild(child, zOrder, name);
+}
+
+void GClientSpriteBatchNode::reorderChild(ax::Node* child, int zOrder) {
+    if (!child) return;
+    ax::Node::reorderChild(child, zOrder);
+}
+
+void GClientSpriteBatchNode::removeChild(ax::Node* child, bool cleanup) {
+    if (!child) return;
+    ax::Node::removeChild(child, cleanup);
+}
+
+void GClientSpriteBatchNode::removeAllChildrenWithCleanup(bool cleanup) {
+    ax::Node::removeAllChildrenWithCleanup(cleanup);
+}
+
+bool GClientSpriteBatchNode::setProgramState(ax::backend::ProgramState* programState, bool ownPS) {
+    if (!programState) return false;
+    return ax::Node::setProgramState(programState, ownPS);
+}
+
+std::string GClientSpriteBatchNode::getDescription() const {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "<SpriteBatchNode | tag = %d>", _tag);
+    return std::string(buf);
 }
 
 namespace ui {
@@ -610,6 +769,7 @@ const char* inferAxObjectToluaType(ax::Object* obj) {
     GCLIENT_TRY_TAG(ax::ui::Layout, "axui.Layout");
     GCLIENT_TRY_TAG(ax::ui::Widget, "axui.Widget");
     GCLIENT_TRY_TAG(cocostudio::Armature, "ccs.Armature");
+    GCLIENT_TRY_TAG(ax::SpriteBatchNode, "ax.SpriteBatchNode");
     GCLIENT_TRY_TAG(ax::Sprite, "ax.Sprite");
     GCLIENT_TRY_TAG(ax::Layer, "ax.Layer");
     GCLIENT_TRY_TAG(ax::Node, "ax.Node");

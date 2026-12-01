@@ -561,6 +561,176 @@ bool testLua226CompatShimCleanupBoolForwarding() {
     return vm.evalExpectString(verifyCleanup, "cleanup_forwarding_ok", "Cleanup Forwarding Error");
 }
 
+bool testLua226CompatShimSpriteBatchNodeAliasesAndOverloads() {
+    ScopedLuaVm vm;
+    CHECK_ABI(vm.L != nullptr);
+
+    const char* setupMocks = R"LUA(
+        local reg = {}
+        local udMeta = {}
+        local ops = {}
+
+        local function makeIsClass(typeName, baseTypeName, methods)
+            local mt = methods or {}
+            mt.__tolua_type = typeName
+            local baseMt = baseTypeName and reg[baseTypeName] or nil
+            mt.__base_mt = baseMt
+            mt.__index = function(obj, k)
+                if type(obj) == "userdata" then
+                    local cur = udMeta[obj]
+                    while cur do
+                        local v = rawget(cur, k)
+                        if v ~= nil then return v end
+                        cur = cur.__base_mt
+                    end
+                    return nil
+                end
+                local v = rawget(mt, k)
+                if v ~= nil then return v end
+                return baseMt and rawget(baseMt, k) or nil
+            end
+            reg[typeName] = mt
+            local cls = { [".isclass"] = true }
+            setmetatable(cls, mt)
+            rawset(mt, "create", rawget(mt, "create") or function()
+                local u = newproxy(true)
+                local um = getmetatable(u)
+                udMeta[u] = mt
+                um.__index = mt.__index
+                return u
+            end)
+            return cls
+        end
+
+        tolua = {
+            type = function(o)
+                if type(o) == "userdata" and udMeta[o] then return udMeta[o].__tolua_type end
+                return type(o)
+            end,
+            cast = function(o, targetType)
+                if type(o) ~= "userdata" then return o end
+                local targetMt = reg[targetType]
+                if not targetMt then return targetType end
+                udMeta[o] = targetMt
+                return o
+            end,
+        }
+
+        local function newProxyOf(typeName)
+            local u = newproxy(true)
+            local um = getmetatable(u)
+            local mt = reg[typeName]
+            udMeta[u] = mt
+            um.__index = mt.__index
+            return u
+        end
+
+        ax = {
+            Object = makeIsClass("ax.Object", nil, {}),
+        }
+        ax.Node = makeIsClass("ax.Node", "ax.Object", {})
+        ax.Sprite = makeIsClass("ax.Sprite", "ax.Node", {})
+        ax.Texture2D = makeIsClass("ax.Texture2D", "ax.Object", {})
+        ax.SpriteBatchNode = makeIsClass("ax.SpriteBatchNode", "ax.Node", {
+            create = function(cls, fileImage, capacity)
+                table.insert(ops, {"create", fileImage, capacity})
+                return newProxyOf("ax.SpriteBatchNode")
+            end,
+            createWithTexture = function(cls, tex, capacity)
+                table.insert(ops, {"createWithTexture", tex ~= nil, capacity})
+                return newProxyOf("ax.SpriteBatchNode")
+            end,
+            new = function(cls)
+                table.insert(ops, {"new"})
+                return newProxyOf("ax.SpriteBatchNode")
+            end,
+            initWithTexture = function(self, tex, cap)
+                table.insert(ops, {"initWithTexture", tex ~= nil, cap})
+                return true
+            end,
+            initWithFile = function(self, fileImage, cap)
+                table.insert(ops, {"initWithFile", fileImage, cap})
+                return true
+            end,
+            addChild = function(self, child, z, tagOrName)
+                table.insert(ops, {"addChild", child ~= nil, z, tagOrName})
+                return self
+            end,
+            reorderChild = function(self, child, z)
+                table.insert(ops, {"reorderChild", child ~= nil, z})
+                return self
+            end,
+            removeChild = function(self, child, cleanup)
+                table.insert(ops, {"removeChild", child ~= nil, cleanup})
+                return self
+            end,
+            removeAllChildrenWithCleanup = function(self, cleanup)
+                table.insert(ops, {"removeAllChildrenWithCleanup", cleanup})
+                return self
+            end,
+            removeAllChildren = function(self, cleanup)
+                table.insert(ops, {"removeAllChildren", cleanup})
+                return self
+            end,
+        })
+        ax.TextureCache = makeIsClass("ax.TextureCache", "ax.Object", {
+            getTextureForKey = function(self, key)
+                table.insert(ops, {"getTextureForKey", key})
+                return nil
+            end,
+        })
+        axui = {
+            Widget = makeIsClass("axui.Widget", "ax.Node", {}),
+            Scale9Sprite = makeIsClass("axui.Scale9Sprite", "ax.Node", {}),
+        }
+        _G.__getBatchOps = function() return ops end
+    )LUA";
+    CHECK_ABI(luaL_dostring(vm.L, setupMocks) == 0);
+    CHECK_ABI(gclient::compat::InstallLua226CompatShim(vm.L));
+
+    const char* verifyScript = R"LUA(
+        assert(CCSpriteBatchNode == ax.SpriteBatchNode, "CCSpriteBatchNode must alias ax.SpriteBatchNode")
+
+        local tex = ax.Texture2D:create()
+        local b1 = CCSpriteBatchNode:create("gameImage/number/VIP.pvr.ccz")
+        local b2 = CCSpriteBatchNode:createWithTexture(tex, 16)
+        local b3 = CCSpriteBatchNode:new()
+        assert(b1 ~= nil and b2 ~= nil and b3 ~= nil)
+
+        local c1 = tolua.cast(b1, "CCSpriteBatchNode")
+        local c2 = tolua.cast(b1, "ax.SpriteBatchNode")
+        assert(type(c1) == "userdata" and tolua.type(c1) == "ax.SpriteBatchNode")
+        assert(type(c2) == "userdata" and tolua.type(c2) == "ax.SpriteBatchNode")
+
+        local s9 = axui.Scale9Sprite:create()
+        local s9Cast = tolua.cast(s9, "CCSpriteBatchNode")
+        assert(tolua.type(s9Cast) == "axui.Scale9Sprite", "Scale9Sprite must not be cast to SpriteBatchNode")
+
+        local child = ax.Sprite:create()
+        b1:addChild(child)
+        b1:addChild(child, 5, 42)
+        b1:addChild(child, 6, "digit_1")
+        b1:reorderChild(child, 9)
+        b1:removeChild(child, true)
+        b1:removeAllChildrenWithCleanup(true)
+
+        local ops = __getBatchOps()
+        assert(ops[1][1] == "create" and ops[1][2] == "gameImage/number/VIP.pvr.ccz")
+        assert(ops[2][1] == "createWithTexture" and ops[2][2] == true and ops[2][3] == 16)
+        assert(ops[3][1] == "new")
+        assert(ops[4][1] == "addChild" and ops[4][2] == true)
+        assert(ops[5][1] == "addChild" and ops[5][3] == 5 and ops[5][4] == 42)
+        assert(ops[6][1] == "addChild" and ops[6][3] == 6 and ops[6][4] == "digit_1")
+        assert(ops[7][1] == "reorderChild" and ops[7][3] == 9)
+        assert(ops[8][1] == "removeChild" and ops[8][3] == true)
+        assert(ops[9][1] == "removeAllChildrenWithCleanup" and ops[9][2] == true)
+
+        assert(ax.TextureCache.textureForKey == ax.TextureCache.getTextureForKey)
+        return "spritebatchnode_shim_verified"
+    )LUA";
+    return vm.evalExpectString(verifyScript, "spritebatchnode_shim_verified", "SpriteBatchNode Shim Error");
+}
+
 bool testWin32InProcessCrtHygiene() {
 #ifdef _WIN32
     HMODULE hLua = ::GetModuleHandleW(L"lua51.dll");
@@ -598,6 +768,7 @@ int main() {
     suite.run("04b_Lua226CompatShim_Stroke_TitleStroke_Shadow_And_RichTextAliases", testLua226CompatShimStrokeAndRichText);
     suite.run("04c_Lua226CompatShim_ToluaIsClassMetatable_And_SafeWidgetCast", testLua226CompatShimToluaIsClassAndSafeWidgetCast);
     suite.run("04d_Lua226CompatShim_CleanupBoolForwarding_NodeAndWidget", testLua226CompatShimCleanupBoolForwarding);
+    suite.run("04e_Lua226CompatShim_SpriteBatchNode_Aliases_And_Overloads", testLua226CompatShimSpriteBatchNodeAliasesAndOverloads);
     suite.run("05_Win32InProcess_Lua51Exports_And_ZeroLegacyCrtHygiene", testWin32InProcessCrtHygiene);
     return suite.finishWithBanner();
 }
