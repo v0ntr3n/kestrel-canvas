@@ -2046,10 +2046,13 @@ int hook_ImageView_setTextureRect(lua_State* L) {
     if (sp && sp->getTexture()) {
         if (auto* sf = ax::SpriteFrame::createWithTexture(sp->getTexture(), rect)) {
             struct ImageViewTexAccess : public ax::ui::ImageView {
-                using ax::ui::ImageView::loadTexture;
+                static void applyCroppedFrame(ax::ui::ImageView* iv, ax::SpriteFrame* frame) {
+                    auto* acc = static_cast<ImageViewTexAccess*>(iv);
+                    acc->_imageRenderer->initWithSpriteFrame(frame);
+                    acc->setupTexture();
+                }
             };
-            void (ax::ui::ImageView::*loadSfFn)(ax::SpriteFrame*) = &ImageViewTexAccess::loadTexture;
-            (self->*loadSfFn)(sf);
+            ImageViewTexAccess::applyCroppedFrame(self, sf);
         }
     }
     return 0;
