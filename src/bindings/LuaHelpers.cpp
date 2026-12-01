@@ -2440,7 +2440,8 @@ int hook_SpriteBatchNode_insertQuadFromSprite(lua_State* L) {
     if (auto* compatBatch = dynamic_cast<ax::GClientSpriteBatchNode*>(self)) {
         auto* atlas = compatBatch->getTextureAtlas();
         const bool inBounds = (index >= 0) && (!atlas || index < static_cast<ssize_t>(atlas->getCapacity()));
-        if (sprite && sprite != compatBatch && sprite->getParent() == nullptr && inBounds) {
+        if (sprite && static_cast<const ax::Node*>(sprite) != static_cast<const ax::Node*>(compatBatch) &&
+            sprite->getParent() == nullptr && inBounds) {
             compatBatch->addChild(sprite, sprite->getLocalZOrder(), sprite->getTag());
         }
         lua_settop(L, 1);
@@ -2448,7 +2449,7 @@ int hook_SpriteBatchNode_insertQuadFromSprite(lua_State* L) {
     }
     auto* atlas = self->getTextureAtlas();
     auto* batchTex = self->getTexture();
-    if (sprite && sprite != self && atlas &&
+    if (sprite && static_cast<const ax::Node*>(sprite) != static_cast<const ax::Node*>(self) && atlas &&
         index >= 0 && index <= static_cast<ssize_t>(atlas->getTotalQuads()) &&
         sprite->getTexture() && batchTex &&
         sprite->getTexture()->getBackendTexture() != nullptr &&
@@ -2488,7 +2489,7 @@ int hook_SpriteBatchNode_appendChild(lua_State* L) {
     }
     auto* sp = dynamic_cast<ax::Sprite*>(child);
     auto* batchTex = self->getTexture();
-    if (sp && sp != self && self->getTextureAtlas() &&
+    if (sp && static_cast<const ax::Node*>(sp) != static_cast<const ax::Node*>(self) && self->getTextureAtlas() &&
         sp->getTexture() && batchTex &&
         sp->getTexture()->getBackendTexture() != nullptr &&
         sp->getTexture()->getBackendTexture() == batchTex->getBackendTexture()) {
