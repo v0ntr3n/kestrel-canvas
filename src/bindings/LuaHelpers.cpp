@@ -3767,6 +3767,23 @@ void wrapMetatableMethods(lua_State* L, const char* typeName, std::span<const lu
     lua_pop(L, 1);
 }
 
+void rawSetTableMethods(lua_State* L, const char* nsName, const char* clsName, std::span<const luaL_Reg> hooks) {
+    lua_getglobal(L, nsName);
+    if (lua_istable(L, -1)) {
+        lua_getfield(L, -1, clsName);
+        if (lua_istable(L, -1)) {
+            for (const auto& h : hooks) {
+                if (!h.name || !h.func) continue;
+                lua_pushstring(L, h.name);
+                lua_pushcfunction(L, h.func);
+                lua_rawset(L, -3);
+            }
+        }
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+}
+
 } // namespace
 
 // ============================================================================
@@ -4022,69 +4039,17 @@ void RegisterAssetLoaderHooks(lua_State* L) {
     wrapMetatableMethods(L, "axui.ImageView", kImageViewHooks);
     wrapMetatableMethods(L, "ccs.BatchNode", kBatchNodeHooks);
     wrapMetatableMethods(L, "ax.SpriteBatchNode", kSpriteBatchNodeHooks);
-    lua_getglobal(L, "ccs");
-    if (lua_istable(L, -1)) {
-        lua_getfield(L, -1, "BatchNode");
-        if (lua_istable(L, -1)) {
-            lua_pushcfunction(L, hook_BatchNode_create);
-            lua_setfield(L, -2, "create");
-        }
-        lua_pop(L, 1);
-    }
-    lua_pop(L, 1);
-    lua_getglobal(L, "ax");
-    if (lua_istable(L, -1)) {
-        lua_getfield(L, -1, "Sprite");
-        if (lua_istable(L, -1)) {
-            lua_pushcfunction(L, (hookCreateSpriteLike<ax::Sprite, "ax.Sprite">));
-            lua_setfield(L, -2, "create");
-            lua_pushcfunction(L, (hookCreateWithFrameNameLike<ax::Sprite, "ax.Sprite", true>));
-            lua_setfield(L, -2, "createWithSpriteFrameName");
-        }
-        lua_pop(L, 1);
 
-        lua_getfield(L, -1, "SpriteFrameCache");
-        if (lua_istable(L, -1)) {
-            lua_pushcfunction(L, hook_SpriteFrameCache_addSpriteFrames);
-            lua_setfield(L, -2, "addSpriteFrames");
-            lua_pushcfunction(L, hook_SpriteFrameCache_addSpriteFrames);
-            lua_setfield(L, -2, "addSpriteFramesWithFile");
-            lua_pushcfunction(L, hook_SpriteFrameCache_addSpriteFrames);
-            lua_setfield(L, -2, "addSpriteFramesWithBinary");
-            lua_pushcfunction(L, hook_SpriteFrameCache_removeSpriteFramesFromFile);
-            lua_setfield(L, -2, "removeSpriteFramesFromFile");
-            lua_pushcfunction(L, hook_SpriteFrameCache_getSpriteFrameByName);
-            lua_setfield(L, -2, "getSpriteFrameByName");
-            lua_pushcfunction(L, hook_SpriteFrameCache_getSpriteFrameByName);
-            lua_setfield(L, -2, "spriteFrameByName");
-        }
-        lua_pop(L, 1);
-
-        lua_getfield(L, -1, "SpriteBatchNode");
-        if (lua_istable(L, -1)) {
-            lua_pushcfunction(L, hook_SpriteBatchNode_create);
-            lua_setfield(L, -2, "create");
-            lua_pushcfunction(L, hook_SpriteBatchNode_createWithTexture);
-            lua_setfield(L, -2, "createWithTexture");
-            lua_pushcfunction(L, hook_SpriteBatchNode_new);
-            lua_setfield(L, -2, "new");
-        }
-        lua_pop(L, 1);
-    }
-    lua_pop(L, 1);
-
-    lua_getglobal(L, "axui");
-    if (lua_istable(L, -1)) {
-        lua_getfield(L, -1, "Scale9Sprite");
-        if (lua_istable(L, -1)) {
-            lua_pushcfunction(L, (hookCreateSpriteLike<ax::ui::Scale9Sprite, "axui.Scale9Sprite">));
-            lua_setfield(L, -2, "create");
-            lua_pushcfunction(L, (hookCreateWithFrameNameLike<ax::ui::Scale9Sprite, "axui.Scale9Sprite", false>));
-            lua_setfield(L, -2, "createWithSpriteFrameName");
-        }
-        lua_pop(L, 1);
-    }
-    lua_pop(L, 1);
+    static constexpr luaL_Reg kSpriteBatchNodeClassHooks[] = {
+        {"create", hook_SpriteBatchNode_create},
+        {"createWithTexture", hook_SpriteBatchNode_createWithTexture},
+        {"new", hook_SpriteBatchNode_new},
+    };
+    rawSetTableMethods(L, "ccs", "BatchNode", kBatchNodeHooks);
+    rawSetTableMethods(L, "ax", "Sprite", kSpriteHooks);
+    rawSetTableMethods(L, "ax", "SpriteFrameCache", kSpriteFrameHooks);
+    rawSetTableMethods(L, "ax", "SpriteBatchNode", kSpriteBatchNodeClassHooks);
+    rawSetTableMethods(L, "axui", "Scale9Sprite", kScale9Hooks);
     wrapMetatableMethods(L, "axui.LoadingBar", kLoadingBarHooks);
     for (const char* t : {"axui.Layout", "axui.ScrollView", "axui.ListView", "axui.PageView"}) {
         wrapMetatableMethods(L, t, kLayoutBgHooks);
