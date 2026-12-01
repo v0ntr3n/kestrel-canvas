@@ -509,6 +509,58 @@ bool testLua226CompatShimToluaIsClassAndSafeWidgetCast() {
     return true;
 }
 
+
+bool testLua226CompatShimCleanupBoolForwarding() {
+    ScopedLuaVm vm;
+    CHECK_ABI(vm.L != nullptr);
+
+    const char* setupMocks = R"LUA(
+        local log = {}
+        ax = {
+            Node = {
+                removeFromParent = function(_, c) table.insert(log, {"node_rfp", c}) end,
+                removeAllChildren = function(_, c) table.insert(log, {"node_rac", c}) end,
+            },
+        }
+        axui = {
+            Widget = {
+                removeFromParent = function(_, c) table.insert(log, {"widget_rfp", c}) end,
+                removeAllChildren = function(_, c) table.insert(log, {"widget_rac", c}) end,
+            },
+        }
+        _G.__getCleanupLog = function() return log end
+    )LUA";
+    CHECK_ABI(luaL_dostring(vm.L, setupMocks) == 0);
+    CHECK_ABI(gclient::compat::InstallLua226CompatShim(vm.L));
+
+    const char* verifyCleanup = R"LUA(
+        local n = setmetatable({}, { __index = ax.Node })
+        n:removeFromParentAndCleanup(false)
+        n:removeFromParentAndCleanup(true)
+        n:removeFromParentAndCleanup()
+        n:removeAllChildrenWithCleanup(false)
+        n:removeAllChildrenWithCleanup()
+
+        local w = setmetatable({}, { __index = axui.Widget })
+        w:removeFromParentAndCleanup(false)
+        w:removeAllChildrenWithCleanup(false)
+        w:removeAllChildrenWithCleanup(true)
+
+        local log = __getCleanupLog()
+        assert(#log == 8, "expected 8 calls, got " .. tostring(#log))
+        assert(log[1][1] == "node_rfp"   and log[1][2] == false)
+        assert(log[2][1] == "node_rfp"   and log[2][2] == true)
+        assert(log[3][1] == "node_rfp"   and log[3][2] == true)
+        assert(log[4][1] == "node_rac"   and log[4][2] == false)
+        assert(log[5][1] == "node_rac"   and log[5][2] == true)
+        assert(log[6][1] == "widget_rfp" and log[6][2] == false)
+        assert(log[7][1] == "widget_rac" and log[7][2] == false)
+        assert(log[8][1] == "widget_rac" and log[8][2] == true)
+        return "cleanup_forwarding_ok"
+    )LUA";
+    return vm.evalExpectString(verifyCleanup, "cleanup_forwarding_ok", "Cleanup Forwarding Error");
+}
+
 bool testWin32InProcessCrtHygiene() {
 #ifdef _WIN32
     HMODULE hLua = ::GetModuleHandleW(L"lua51.dll");
@@ -545,6 +597,7 @@ int main() {
     suite.run("04_Lua226CompatShim_Geometry_Handler_BMFont_And_WidgetCallbacks", testLua226CompatShimRuntimeBridges);
     suite.run("04b_Lua226CompatShim_Stroke_TitleStroke_Shadow_And_RichTextAliases", testLua226CompatShimStrokeAndRichText);
     suite.run("04c_Lua226CompatShim_ToluaIsClassMetatable_And_SafeWidgetCast", testLua226CompatShimToluaIsClassAndSafeWidgetCast);
+    suite.run("04d_Lua226CompatShim_CleanupBoolForwarding_NodeAndWidget", testLua226CompatShimCleanupBoolForwarding);
     suite.run("05_Win32InProcess_Lua51Exports_And_ZeroLegacyCrtHygiene", testWin32InProcessCrtHygiene);
     return suite.finishWithBanner();
 }

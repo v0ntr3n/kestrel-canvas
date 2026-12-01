@@ -362,7 +362,27 @@ using UILayer    = ax::ui::TouchGroup;
 namespace extension {
 
 using CCScale9Sprite        = ax::ui::Scale9Sprite;
-using CCArmature            = cocostudio::Armature;
+class GClientArmature : public cocostudio::Armature {
+public:
+    GClientArmature() = default;
+    ~GClientArmature() override = default;
+
+    static GClientArmature* create();
+    static GClientArmature* create(std::string_view name);
+    static GClientArmature* create(std::string_view name, cocostudio::Bone* parentBone);
+
+    void update(float dt) override;
+    void draw(ax::Renderer* renderer, const ax::Mat4& transform, uint32_t flags) override;
+
+    static void clampSkinSubRectUVs(cocostudio::Skin* skin);
+    static void clampArmatureBoneColorsRecursive(cocostudio::Armature* arm);
+    static void drawArmatureCompatible(cocostudio::Armature* arm,
+                                       ax::Renderer* renderer,
+                                       const ax::Mat4& transform,
+                                       uint32_t flags);
+};
+
+using CCArmature            = GClientArmature;
 using CCArmatureAnimation   = cocostudio::ArmatureAnimation;
 using CCArmatureDataManager = cocostudio::ArmatureDataManager;
 using CCArmatureData        = cocostudio::ArmatureData;

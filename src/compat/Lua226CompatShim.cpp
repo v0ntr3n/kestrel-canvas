@@ -177,7 +177,7 @@ do
     CCLabelTTF = "ax.Label", CCLabelBMFont = "ax.Label",
     CCScale9Sprite = "axui.Scale9Sprite", Scale9Sprite = "axui.Scale9Sprite",
     CCEditBox = "axui.EditBox", EditBox = "axui.EditBox",
-    TouchGroup = "TouchGroup", UILayer = "TouchGroup", RichText = "axui.RichText",
+    TouchGroup = "TouchGroup", UILayer = "TouchGroup", RichText = "RichText", UIRichText = "RichText",
     Panel = "axui.Layout", TextButton = "axui.Button", DragPanel = "axui.ScrollView",
     Label = "axui.Text", UILabel = "axui.Text", Text = "axui.Text", TextArea = "axui.Text",
     LabelAtlas = "axui.TextAtlas", UILabelAtlas = "axui.TextAtlas", TextAtlas = "axui.TextAtlas",
@@ -584,8 +584,8 @@ do
     _defCls(ax.Node, "getVertexZ",             ax.Node.getPositionZ)
     _defCls(ax.Node, "boundingBox",            ax.Node.getBoundingBox)
     _defCls(ax.Node, "numberOfRunningActions", ax.Node.getNumberOfRunningActions)
-    _defCls(ax.Node, "removeFromParentAndCleanup",   function(self) return self:removeFromParent() end)
-    _defCls(ax.Node, "removeAllChildrenWithCleanup", function(self) return self:removeAllChildren() end)
+    _defCls(ax.Node, "removeFromParentAndCleanup",   function(self, cleanup) return self:removeFromParent(cleanup ~= false) end)
+    _defCls(ax.Node, "removeAllChildrenWithCleanup", function(self, cleanup) return self:removeAllChildren(cleanup ~= false) end)
     _defCls(ax.Node, "pauseSchedulerAndActions",     ax.Node.pause)
     _defCls(ax.Node, "resumeSchedulerAndActions",    ax.Node.resume)
     _defCls(ax.Node, "ignoreAnchorPointForPosition", ax.Node.setIgnoreAnchorPointForPosition or function() end)
@@ -606,6 +606,15 @@ do
     end
     _defCls(ax.Node, "setSize", function(self, a, b) if b ~= nil then return self:setContentSize(a, b) end return self:setContentSize(a) end)
     _defCls(ax.Node, "getSize", function(self) return self:getContentSize() end)
+    _defCls(ax.Node, "addNode", function(self, child, z, tag)
+      if tag ~= nil then return self:addChild(child, z, tag) end
+      if z ~= nil then return self:addChild(child, z) end
+      return self:addChild(child)
+    end)
+    _defCls(ax.Node, "removeNode", function(self, child, cleanup) return self:removeChild(child, cleanup ~= false) end)
+    _defCls(ax.Node, "removeNodeByTag", function(self, tag, cleanup) return self:removeChildByTag(tag, cleanup ~= false) end)
+    _defCls(ax.Node, "removeAllNodes", function(self) return self:removeAllChildren() end)
+    _defCls(ax.Node, "getNodeByTag", function(self, tag) return self:getChildByTag(tag) end)
   end
 
   if ax.Layer then
@@ -790,6 +799,8 @@ do
     _setCls(axui.Widget, "getSize",         function(self) return self:getContentSize() end)
     _defCls(axui.Widget, "getWidgetByName", function(self, n) return axui.Helper:seekWidgetByName(self, n) end)
     _defCls(axui.Widget, "getWidgetByTag",  function(self, t) return axui.Helper:seekWidgetByTag(self, t) end)
+    _defCls(axui.Widget, "removeFromParentAndCleanup",   function(self, cleanup) return self:removeFromParent(cleanup ~= false) end)
+    _defCls(axui.Widget, "removeAllChildrenWithCleanup", function(self, cleanup) return self:removeAllChildren(cleanup ~= false) end)
     if axui.Widget.addTouchEventListener then
       _setCls(axui.Widget, "addTouchEventListener", _wrapTargetCb(axui.Widget.addTouchEventListener))
     end
@@ -807,8 +818,8 @@ do
     _defCls(axui.TextAtlas, "getStringValue", axui.TextAtlas.getString)
   end
   if axui.CheckBox then
-    _defCls(axui.CheckBox, "setSelectedState", axui.CheckBox.setSelected)
-    _defCls(axui.CheckBox, "getSelectedState", axui.CheckBox.isSelected)
+    _setCls(axui.CheckBox, "setSelectedState", function(self, b) return self:setSelected(b and true or false) end)
+    _setCls(axui.CheckBox, "getSelectedState", function(self) return self:isSelected() end)
     _setCls(axui.CheckBox, "addEventListenerCheckBox", _wrapTargetCb(axui.CheckBox.addEventListener or axui.CheckBox.addEventListenerCheckBox))
   end
   if ax.Sprite then

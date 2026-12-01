@@ -4,12 +4,19 @@
 #include "common/KestrelCrypto.h"
 #include "common/KestrelUtf8.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(_WIN32)
@@ -20,6 +27,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <sys/stat.h>
 #endif
 
 #if defined(GCLIENT_ENABLE_COCOS2DX) || !defined(GCLIENT_STANDALONE_BUILD)
@@ -50,10 +59,12 @@ using gclient::common::readLE;
 static const BtKeyEntry kBtDefaultKeyTables[kBtKeyTableCount] = {};
 #endif
 
-std::mutex           g_runtimeKeyTablesMutex;
-std::vector<uint8_t> g_runtimeKeyStorage[kBtKeyTableCount];
-BtKeyEntry           g_runtimeKeyTables[kBtKeyTableCount] = {};
-std::atomic<bool>    g_warnedMissingKeys{false};
+std::mutex                            g_runtimeKeyTablesMutex;
+std::vector<uint8_t>                  g_runtimeKeyStorage[kBtKeyTableCount];
+BtKeyEntry                            g_runtimeKeyTables[kBtKeyTableCount] = {};
+std::atomic<bool>                     g_warnedMissingKeys{false};
+std::atomic<uint64_t>                 g_assetLookupEpoch{1};
+std::atomic<StartupKeepaliveCallback> g_startupKeepaliveCallback{nullptr};
 
 #if !defined(GCLIENT_STANDALONE_BUILD)
 gclient::diagnostics::LogLevel ParseLogLevel(const char* level) {
@@ -125,6 +136,24 @@ const char* StatusToString(DecryptStatus status) {
 }
 
 } // namespace
+
+uint64_t GetAssetLookupEpoch() noexcept {
+    return g_assetLookupEpoch.load(std::memory_order_acquire);
+}
+
+void BumpAssetLookupEpoch() noexcept {
+    g_assetLookupEpoch.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void SetStartupKeepaliveCallback(StartupKeepaliveCallback callback) noexcept {
+    g_startupKeepaliveCallback.store(callback, std::memory_order_release);
+}
+
+void PumpStartupKeepalive() noexcept {
+    if (StartupKeepaliveCallback cb = g_startupKeepaliveCallback.load(std::memory_order_acquire)) {
+        cb();
+    }
+}
 
 bool HasDecryptKeys() {
     std::lock_guard<std::mutex> lock(g_runtimeKeyTablesMutex);
@@ -406,9 +435,16 @@ FILE* OpenWin32ReadBinary(const std::string& utf8OrLocalPath) {
         return ::_wfopen(wide.c_str(), L"rb");
     };
 
-    if (FILE* fp = openNormalizedWide(gclient::utf8::utf8ToWide(utf8OrLocalPath))) {
+    const std::wstring utf8Wide = gclient::utf8::utf8ToWide(utf8OrLocalPath);
+    if (FILE* fp = openNormalizedWide(utf8Wide)) {
         return fp;
     }
+
+    const bool hasNonAscii = std::any_of(
+        utf8OrLocalPath.begin(), utf8OrLocalPath.end(),
+        [](char ch) { return static_cast<unsigned char>(ch) >= 0x80u; });
+    if (!hasNonAscii) return nullptr;
+
     const int req = ::MultiByteToWideChar(
         CP_ACP, 0, utf8OrLocalPath.data(), static_cast<int>(utf8OrLocalPath.size()), nullptr, 0);
     if (req <= 0) return nullptr;
@@ -417,6 +453,7 @@ FILE* OpenWin32ReadBinary(const std::string& utf8OrLocalPath) {
                               static_cast<int>(utf8OrLocalPath.size()), acpWide.data(), req) <= 0) {
         return nullptr;
     }
+    if (acpWide == utf8Wide) return nullptr;
     return openNormalizedWide(std::move(acpWide));
 }
 
@@ -460,6 +497,8 @@ unsigned char* LoadAndDecryptFileData(const std::string& filePath,
     const std::string normPath = NormalizeAssetPath(filePath);
     if (normPath.empty()) return nullptr;
 
+    PumpStartupKeepalive();
+
     unsigned long  rawSize  = 0;
     unsigned char* buffer   = nullptr;
     std::string    fullPath = normPath;
@@ -475,11 +514,15 @@ unsigned char* LoadAndDecryptFileData(const std::string& filePath,
         if (!fu) return nullptr;
 
         const std::string compatNorm = gclient::compat::ResolveConvertedAssetPath(normPath);
-        const std::string resolved   = fu->fullPathForFilename(compatNorm);
-        fullPath                     = resolved.empty() ? compatNorm : resolved;
+        const bool        isAbs      = fu->isAbsolutePath(compatNorm);
+        const std::string resolved   = isAbs ? compatNorm : fu->fullPathForFilename(compatNorm);
+        if (!isAbs && resolved.empty()) {
+            return nullptr;
+        }
+        fullPath = resolved.empty() ? compatNorm : resolved;
 #if defined(_WIN32)
         buffer = ReadRawBinaryWin32(fullPath, &rawSize);
-        if (!buffer && fullPath != compatNorm) {
+        if (!buffer && fullPath != compatNorm && isAbs) {
             buffer = ReadRawBinaryWin32(compatNorm, &rawSize);
         }
 #endif
@@ -560,9 +603,40 @@ using BtPlatformFileUtilsBase = ax::FileUtils;
 #endif
 
 namespace {
+
+struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+
+using TransparentStringSet = std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>;
+
+struct SearchPathSnapshot {
+    std::vector<std::string> paths;
+    std::string              defaultResRoot;
+    std::vector<uint8_t>     usable;
+};
+
 class BtDecryptFileUtils final : public BtPlatformFileUtilsBase {
 public:
+    static constexpr size_t kMaxNegativeRelCacheEntries = 32768;
+
     BtDecryptFileUtils() = default;
+
+    using BtPlatformFileUtilsBase::writeStringToFile;
+    using BtPlatformFileUtilsBase::writeDataToFile;
+    using BtPlatformFileUtilsBase::writeValueMapToFile;
+    using BtPlatformFileUtilsBase::writeValueVectorToFile;
+    using BtPlatformFileUtilsBase::removeFile;
+    using BtPlatformFileUtilsBase::removeDirectory;
+    using BtPlatformFileUtilsBase::renameFile;
+    using BtPlatformFileUtilsBase::createDirectories;
+
     bool initAndAdoptFrom(const ax::FileUtils* prev) {
         if (!BtPlatformFileUtilsBase::init()) return false;
         if (prev) {
@@ -574,8 +648,138 @@ public:
         return true;
     }
 
+    void purgeCachedEntries() override {
+        std::lock_guard<std::mutex> lock(m_lookupCacheMutex);
+        BtPlatformFileUtilsBase::purgeCachedEntries();
+        invalidateLookupCachesLocked(false);
+    }
+
+    void setSearchPaths(const std::vector<std::string>& searchPaths) override {
+        std::lock_guard<std::mutex> lock(m_lookupCacheMutex);
+        BtPlatformFileUtilsBase::setSearchPaths(searchPaths);
+        invalidateLookupCachesLocked(false);
+    }
+
+    void setWritablePath(std::string_view writablePath) override {
+        std::lock_guard<std::mutex> lock(m_lookupCacheMutex);
+        BtPlatformFileUtilsBase::setWritablePath(writablePath);
+        invalidateLookupCachesLocked(false);
+    }
+
+    bool createDirectories(std::string_view dirPath) const override {
+        const bool ok = BtPlatformFileUtilsBase::createDirectories(dirPath);
+        if (ok) invalidateOnMutation();
+        return ok;
+    }
+
+    bool writeToFile(const ax::ValueMap& dict, std::string_view fullPath) const override {
+        const bool ok = BtPlatformFileUtilsBase::writeToFile(dict, fullPath);
+        if (ok) invalidateOnMutation();
+        return ok;
+    }
+
+    bool writeStringToFile(std::string_view dataStr, std::string_view fullPath) const override {
+        const bool ok = BtPlatformFileUtilsBase::writeStringToFile(dataStr, fullPath);
+        if (ok) invalidateOnMutation();
+        return ok;
+    }
+
+    bool writeDataToFile(const ax::Data& data, std::string_view fullPath) const override {
+        const bool ok = BtPlatformFileUtilsBase::writeDataToFile(data, fullPath);
+        if (ok) invalidateOnMutation();
+        return ok;
+    }
+
+    bool writeValueMapToFile(const ax::ValueMap& dict, std::string_view fullPath) const override {
+        const bool ok = BtPlatformFileUtilsBase::writeValueMapToFile(dict, fullPath);
+        if (ok) invalidateOnMutation();
+        return ok;
+    }
+
+    bool writeValueVectorToFile(const ax::ValueVector& vecData, std::string_view fullPath) const override {
+        const bool ok = BtPlatformFileUtilsBase::writeValueVectorToFile(vecData, fullPath);
+        if (ok) invalidateOnMutation();
+        return ok;
+    }
+
+    bool removeFile(std::string_view filepath) const override {
+        const bool ok = BtPlatformFileUtilsBase::removeFile(filepath);
+        if (ok) invalidateOnMutation();
+        return ok;
+    }
+
+    bool removeDirectory(std::string_view dirPath) const override {
+        const bool ok = BtPlatformFileUtilsBase::removeDirectory(dirPath);
+        if (ok) invalidateOnMutation();
+        return ok;
+    }
+
+    bool renameFile(std::string_view path, std::string_view oldname, std::string_view name) const override {
+        const bool ok = BtPlatformFileUtilsBase::renameFile(path, oldname, name);
+        if (ok) invalidateOnMutation();
+        return ok;
+    }
+
+    bool renameFile(std::string_view oldfullpath, std::string_view newfullpath) const override {
+        const bool ok = BtPlatformFileUtilsBase::renameFile(oldfullpath, newfullpath);
+        if (ok) invalidateOnMutation();
+        return ok;
+    }
+
+    std::string fullPathForFilename(std::string_view filename) const override {
+        if (filename.empty()) return {};
+        if (isAbsolutePath(filename)) return std::string(filename);
+
+        std::shared_ptr<const SearchPathSnapshot> snap;
+        {
+            std::lock_guard<std::mutex> lock(m_lookupCacheMutex);
+            ensureSearchPathsSyncedLocked();
+
+            if (auto hitIt = _fullPathCache.find(filename); hitIt != _fullPathCache.end()) {
+                return hitIt->second;
+            }
+            if (m_missingRelPathCache.find(filename) != m_missingRelPathCache.end()) {
+                return {};
+            }
+            snap = m_searchSnapshot;
+        }
+
+        const bool hasDotDot = (filename.find("..") != std::string_view::npos);
+        std::string resolved;
+        if (snap) {
+            for (size_t i = 0; i < snap->paths.size(); ++i) {
+                if (!hasDotDot && i < snap->usable.size() && snap->usable[i] == 0u) {
+                    continue;
+                }
+                resolved = this->getPathForFilename(filename, snap->paths[i]);
+                if (!resolved.empty()) {
+                    std::lock_guard<std::mutex> lock(m_lookupCacheMutex);
+                    if (m_searchSnapshot == snap) {
+                        _fullPathCache.emplace(filename, resolved);
+                    }
+                    return resolved;
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(m_lookupCacheMutex);
+            if (m_searchSnapshot == snap) {
+                if (m_missingRelPathCache.size() >= kMaxNegativeRelCacheEntries) {
+                    m_missingRelPathCache.clear();
+                }
+                m_missingRelPathCache.emplace(filename);
+            }
+        }
+        if (isPopupNotify()) {
+            AXLOGD("fullPathForFilename: No file found at {}. Possible missing file.", filename);
+        }
+        return {};
+    }
+
     ax::FileUtils::Status getContents(std::string_view filename,
                                       ax::ResizableBuffer* buffer) const override {
+        PumpStartupKeepalive();
         const auto st = BtPlatformFileUtilsBase::getContents(filename, buffer);
         if (st == ax::FileUtils::Status::OK && buffer && buffer->buffer() != nullptr &&
             buffer->size() >= 16u) {
@@ -590,7 +794,79 @@ public:
         }
         return st;
     }
+
+private:
+    void invalidateOnMutation() const {
+        std::lock_guard<std::mutex> lock(m_lookupCacheMutex);
+        invalidateLookupCachesLocked(true);
+    }
+
+    void invalidateLookupCachesLocked(bool clearBaseCaches) const {
+        if (clearBaseCaches) {
+            _fullPathCache.clear();
+            _fullPathCacheDir.clear();
+        }
+        m_missingRelPathCache.clear();
+        m_searchSnapshot.reset();
+        BumpAssetLookupEpoch();
+    }
+
+    void ensureSearchPathsSyncedLocked() const {
+        if (m_searchSnapshot &&
+            m_searchSnapshot->paths == _searchPathArray &&
+            m_searchSnapshot->defaultResRoot == _defaultResRootPath) {
+            return;
+        }
+
+        if (m_searchSnapshot) {
+            _fullPathCache.clear();
+            _fullPathCacheDir.clear();
+            m_missingRelPathCache.clear();
+            BumpAssetLookupEpoch();
+        }
+
+        auto nextSnap            = std::make_shared<SearchPathSnapshot>();
+        nextSnap->paths          = _searchPathArray;
+        nextSnap->defaultResRoot = _defaultResRootPath;
+        nextSnap->usable.assign(nextSnap->paths.size(), 1u);
+
+        for (size_t i = 0; i < nextSnap->paths.size(); ++i) {
+            std::string_view sp = nextSnap->paths[i];
+            if (sp.empty()) {
+                nextSnap->usable[i] = 1u;
+                continue;
+            }
+            while (sp.size() > 1 && (sp.back() == '/' || sp.back() == '\\')) {
+                if (sp.size() == 3 && sp[1] == ':') break;
+                sp.remove_suffix(1);
+            }
+            std::error_code ec;
+            const std::filesystem::path spFs = gclient::utf8::utf8ToFsPath(sp);
+            const std::filesystem::file_status st = std::filesystem::status(spFs, ec);
+            if (st.type() == std::filesystem::file_type::not_found) {
+                nextSnap->usable[i] = 0u;
+                continue;
+            }
+            if (ec) {
+                nextSnap->usable[i] = 1u;
+                continue;
+            }
+            if (st.type() != std::filesystem::file_type::directory) {
+                nextSnap->usable[i] = 0u;
+                continue;
+            }
+            ec.clear();
+            const bool emptyDir = std::filesystem::is_empty(spFs, ec);
+            nextSnap->usable[i] = (!ec && emptyDir) ? 0u : 1u;
+        }
+        m_searchSnapshot = std::move(nextSnap);
+    }
+
+    mutable std::mutex                                m_lookupCacheMutex;
+    mutable std::shared_ptr<const SearchPathSnapshot> m_searchSnapshot;
+    mutable TransparentStringSet                      m_missingRelPathCache;
 };
+
 } // namespace
 #endif
 
@@ -609,6 +885,7 @@ void InstallBtDecryptHook(cocos2d::CCFileUtils* fileUtils) {
     auto* delegate = new BtDecryptFileUtils();
     if (delegate->initAndAdoptFrom(fu)) {
         ax::FileUtils::setDelegate(delegate);
+        BumpAssetLookupEpoch();
     } else {
         delete delegate;
     }

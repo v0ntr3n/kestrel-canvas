@@ -114,6 +114,17 @@ unsigned char* LoadAndDecryptFileData(const std::string& filePath,
 // and logs key-table readiness.
 void InstallBtDecryptHook(cocos2d::CCFileUtils* fileUtils = nullptr);
 
+// Monotonic lookup-cache epoch incremented whenever search paths, cached entries,
+// or FileUtils filesystem mutations occur so higher-level variant caches invalidate cleanly.
+uint64_t GetAssetLookupEpoch() noexcept;
+void BumpAssetLookupEpoch() noexcept;
+
+// Optional main-thread startup keepalive callback invoked during synchronous asset/Lua reads
+// so Win32/GLFW window messages stay pumped while scripts/main.lua executes.
+using StartupKeepaliveCallback = void (*)() noexcept;
+void SetStartupKeepaliveCallback(StartupKeepaliveCallback callback) noexcept;
+void PumpStartupKeepalive() noexcept;
+
 // Structured error logger for decryption failures.
 void LogDecryptFailure(const DecryptResult& diag, const char* contextPath = nullptr);
 

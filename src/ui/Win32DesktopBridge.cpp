@@ -120,7 +120,8 @@ LRESULT CALLBACK Win32DesktopBridge::subclassProc(HWND hwnd, UINT msg, WPARAM wP
     auto& self = Win32DesktopBridge::instance();
     WNDPROC orig = self.m_origProc;
     const bool readyForInput =
-        !gclient::AppDelegate::hasActiveInstance() || gclient::AppDelegate::isLifecycleReady();
+        !gclient::AppDelegate::hasActiveInstance() ||
+        (gclient::AppDelegate::isLifecycleReady() && !gclient::AppDelegate::isBootstrappingLua());
     auto traceMouseIfEnabled = [&](const char* eventName) {
         if (self.isInputTraceEnabled()) logMouseRoutingTrace(hwnd, eventName, wParam, lParam);
     };

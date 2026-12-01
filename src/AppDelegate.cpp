@@ -468,6 +468,160 @@ bool AppDelegate::isLifecycleReady() noexcept {
     return inst != nullptr && inst->isReady();
 }
 
+bool AppDelegate::isBootstrappingLua() noexcept {
+    AppDelegate* inst = activeInstance();
+    return inst != nullptr && inst->m_bootstrappingLua.load(std::memory_order_acquire);
+}
+
+class AppDelegate::ScopedBootstrapKeepalive final {
+public:
+    static constexpr int kLuaInstructionHookInterval = 25000;
+
+    ScopedBootstrapKeepalive(AppDelegate* app, lua_State* L) noexcept
+        : m_app(app)
+    {
+        if (!m_app || m_app->m_config.headlessServer || m_app->m_config.validateAssetsOnly) {
+            return;
+        }
+        m_active = true;
+        m_prevBootstrapping = m_app->m_bootstrappingLua.exchange(true, std::memory_order_acq_rel);
+        gclient::assets::SetStartupKeepaliveCallback(&AppDelegate::onStartupKeepaliveTick);
+        m_app->pumpStartupKeepaliveIfNeeded();
+
+        if (L != nullptr && lua_gethook(L) == nullptr) {
+            lua_sethook(L, &ScopedBootstrapKeepalive::luaCountHook, LUA_MASKCOUNT, kLuaInstructionHookInterval);
+            m_hookedState = L;
+        }
+    }
+
+    ~ScopedBootstrapKeepalive() {
+        if (m_hookedState != nullptr && lua_gethook(m_hookedState) == &ScopedBootstrapKeepalive::luaCountHook) {
+            lua_sethook(m_hookedState, nullptr, 0, 0);
+        }
+        if (m_active && m_app != nullptr) {
+            if (!m_prevBootstrapping) {
+                gclient::assets::SetStartupKeepaliveCallback(nullptr);
+            }
+            m_app->m_bootstrappingLua.store(m_prevBootstrapping, std::memory_order_release);
+        }
+    }
+
+    ScopedBootstrapKeepalive(const ScopedBootstrapKeepalive&) = delete;
+    ScopedBootstrapKeepalive& operator=(const ScopedBootstrapKeepalive&) = delete;
+
+private:
+    static void luaCountHook(lua_State*, lua_Debug*) {
+        AppDelegate::onStartupKeepaliveTick();
+    }
+
+    AppDelegate* m_app               = nullptr;
+    lua_State*   m_hookedState       = nullptr;
+    bool         m_active            = false;
+    bool         m_prevBootstrapping = false;
+};
+
+void AppDelegate::onStartupKeepaliveTick() noexcept {
+    if (AppDelegate* inst = activeInstance()) {
+        inst->pumpStartupKeepaliveIfNeeded();
+    }
+}
+
+void AppDelegate::pumpStartupKeepaliveIfNeeded() noexcept {
+    if (m_config.headlessServer || m_config.validateAssetsOnly) return;
+    if (!m_bootstrappingLua.load(std::memory_order_acquire)) return;
+    if (std::this_thread::get_id() != m_mainThreadId) return;
+    if (m_inKeepalivePump) return;
+
+    const auto st = m_lifecycleState.load(std::memory_order_acquire);
+    if (st == LifecycleState::ShuttingDown || st == LifecycleState::Terminated || st == LifecycleState::Failed) {
+        return;
+    }
+
+    constexpr auto kKeepaliveInterval = std::chrono::milliseconds(35);
+    const auto now = std::chrono::steady_clock::now();
+    if (m_lastKeepalivePump != std::chrono::steady_clock::time_point{} &&
+        (now - m_lastKeepalivePump) < kKeepaliveInterval) {
+        return;
+    }
+
+    ax::Director* director = ax::Director::getInstance();
+    if (!director) return;
+    auto* renderView = dynamic_cast<ax::RenderViewImpl*>(director->getRenderView());
+    if (!renderView || !renderView->isGfxContextReady()) return;
+
+    m_inKeepalivePump = true;
+    m_lastKeepalivePump = now;
+
+    // Suspend Axmol EventDispatcher while pumping OS messages during synchronous Lua execution:
+    // LuaStack::executeFunctionByHandler() calls lua_settop(L, 0), which would clobber the active
+    // main.lua C/Lua call stack if an early input/focus/resize listener fired mid-require.
+    ax::EventDispatcher* dispatcher = director->getEventDispatcher();
+    const bool prevDispatcherEnabled = (dispatcher != nullptr) && dispatcher->isEnabled();
+    if (prevDispatcherEnabled) {
+        dispatcher->setEnabled(false);
+    }
+
+    renderView->pollEvents();
+
+    if (prevDispatcherEnabled) {
+        dispatcher->setEnabled(true);
+    }
+
+    if (renderView->windowShouldClose()) {
+        if (!m_windowClosedDuringBootstrap.exchange(true, std::memory_order_acq_rel)) {
+            diagnostics::CrashAndTelemetry::log(
+                diagnostics::LogLevel::Info,
+                "AppDelegate",
+                "Window close requested during Lua bootstrap; deferring clean shutdown until bootstrap unwinds");
+#ifdef _WIN32
+            if (HWND hwnd = renderView->getWin32Window(); hwnd && ::IsWindow(hwnd)) {
+                ::ShowWindow(hwnd, SW_HIDE);
+            }
+#endif
+        }
+    }
+
+    m_inKeepalivePump = false;
+}
+
+void AppDelegate::paintInitialDarkBootstrapFrame(ax::Director* director,
+                                                 ax::RenderViewImpl* renderView) {
+    if (!director || !renderView || !renderView->isGfxContextReady()) return;
+    if (renderView->windowShouldClose()) return;
+
+    ax::EventDispatcher* dispatcher = director->getEventDispatcher();
+    const bool prevDispatcherEnabled = (dispatcher != nullptr) && dispatcher->isEnabled();
+    if (prevDispatcherEnabled) {
+        dispatcher->setEnabled(false);
+    }
+
+    if (!isRenderViewZeroOrMinimized(renderView)) {
+        const bool prevStats = director->isStatsDisplay();
+        if (prevStats) {
+            director->setStatsDisplay(false);
+        }
+        const ax::Color4F prevClearColor =
+            director->getRenderer() ? director->getRenderer()->getClearColor() : ax::Color4F::BLACK;
+        director->setClearColor(ax::Color4F(0.05f, 0.06f, 0.08f, 1.0f));
+        for (int pass = 0; pass < 2 && !renderView->windowShouldClose(); ++pass) {
+            director->setNextDeltaTimeZero(true);
+            director->drawScene();
+        }
+        director->setClearColor(prevClearColor);
+        if (prevStats) {
+            director->setStatsDisplay(true);
+        }
+    } else {
+        renderView->pollEvents();
+    }
+
+    if (prevDispatcherEnabled) {
+        dispatcher->setEnabled(true);
+    }
+    director->setNextDeltaTimeZero(true);
+    m_lastKeepalivePump = std::chrono::steady_clock::now();
+}
+
 AppDelegate::AppDelegate(const AppConfig& config)
     : m_config(config)
 {
@@ -822,6 +976,7 @@ void AppDelegate::teardownSubsystems(LifecycleState terminalState) {
 }
 
 void AppDelegate::configureFileUtils() {
+    gclient::assets::InstallBtDecryptHook(ax::FileUtils::getInstance());
     ax::FileUtils* fileUtils = ax::FileUtils::getInstance();
     if (m_config.validateAssetsOnly || m_config.headlessServer || isHeadlessEnvironmentActive()) {
         fileUtils->setPopupNotify(false);
@@ -1179,6 +1334,27 @@ void AppDelegate::registerLuaBindings(lua_State* L) {
     luaL_getmetatable(L, "ax.FileUtils");
     if (lua_istable(L, -1)) {
         static constexpr luaL_Reg kFileUtilsOverrides[] = {
+            {"addSearchPath", [](lua_State* s) -> int {
+                auto* self = ax::FileUtils::getInstance();
+                const char* rawPath = lua_tostring(s, 2);
+                const bool front = lua_gettop(s) >= 3 && lua_toboolean(s, 3) != 0;
+                if (self && rawPath && rawPath[0] != '\0') {
+                    std::string norm = toForwardSlash(rawPath);
+                    if (!norm.empty() && norm.back() != '/') norm.push_back('/');
+                    const auto before = self->getSearchPaths();
+                    const bool alreadyPresent = std::any_of(
+                        before.begin(), before.end(), [&](const std::string& existing) {
+                            std::string e = toForwardSlash(existing);
+                            if (!e.empty() && e.back() != '/') e.push_back('/');
+                            return e == norm;
+                        });
+                    if (!alreadyPresent || front) {
+                        self->addSearchPath(norm, front);
+                        gclient::assets::BumpAssetLookupEpoch();
+                    }
+                }
+                return 0;
+            }},
             {"removeSearchPath", [](lua_State* s) -> int {
                 auto* self = ax::FileUtils::getInstance();
                 const char* target = lua_tostring(s, 2);
@@ -1223,26 +1399,32 @@ void AppDelegate::registerLuaBindings(lua_State* L) {
         lua_getfield(L, -1, "fullPathForFilename");
         if (lua_isfunction(L, -1)) {
             lua_pushcclosure(L, [](lua_State* s) -> int {
-                auto* self = ax::FileUtils::getInstance();
-                const char* rel = lua_tostring(s, 2);
-                if (self && rel && rel[0] != '\0') {
-                    for (const auto& base : self->getSearchPaths()) {
-                        if (base.empty()) continue;
-                        std::string cand = base;
-                        if (cand.back() != '/' && cand.back() != '\\') cand.push_back('/');
-                        cand += rel;
-                        std::error_code ec;
-                        if (fs::is_directory(utf8ToFsPath(cand), ec)) {
-                            cand = toForwardSlash(std::move(cand));
-                            lua_pushlstring(s, cand.data(), cand.size());
-                            return 1;
-                        }
-                    }
-                }
                 lua_pushvalue(s, lua_upvalueindex(1));
                 lua_pushvalue(s, 1);
                 lua_pushvalue(s, 2);
                 lua_call(s, 2, 1);
+
+                size_t resolvedLen = 0;
+                const char* resolvedStr = lua_tolstring(s, -1, &resolvedLen);
+                if (resolvedStr && resolvedLen > 0) {
+                    return 1;
+                }
+
+                auto* self = ax::FileUtils::getInstance();
+                const char* rel = lua_tostring(s, 2);
+                if (self && rel && rel[0] != '\0') {
+                    std::string dirResolved = self->fullPathForDirectory(rel);
+                    if (!dirResolved.empty()) {
+                        dirResolved = toForwardSlash(std::move(dirResolved));
+                        while (dirResolved.size() > 1 && dirResolved.back() == '/') {
+                            if (dirResolved.size() == 3 && dirResolved[1] == ':') break;
+                            dirResolved.pop_back();
+                        }
+                        lua_pop(s, 1);
+                        lua_pushlstring(s, dirResolved.data(), dirResolved.size());
+                        return 1;
+                    }
+                }
                 return 1;
             }, 1);
             lua_setfield(L, -2, "fullPathForFilename");
@@ -1281,6 +1463,7 @@ int AppDelegate::executeBootstrapScript(ax::LuaEngine* engine, const std::string
     if (!engine || !engine->getLuaStack() || !engine->getLuaStack()->getLuaState()) return -1;
 
     lua_State* L = engine->getLuaStack()->getLuaState();
+    ScopedBootstrapKeepalive keepaliveScope(this, L);
     engine->getLuaStack()->clean();
     lua_settop(L, 0);
     installKestrelBootstrapTable(L);
@@ -1416,8 +1599,16 @@ void AppDelegate::performSoftRestart() {
     lua_gc(L, LUA_GCCOLLECT, 0);
     lua_settop(L, 0);
 
+    if (m_mainThreadId == std::thread::id{}) {
+        m_mainThreadId = std::this_thread::get_id();
+    }
     const std::string entryScript = resolveEntryScriptRelativePath();
     const int status = executeBootstrapScript(engine, entryScript);
+    if (!m_config.headlessServer) {
+        if (ax::Director* director = ax::Director::getInstance()) {
+            director->setNextDeltaTimeZero(true);
+        }
+    }
     if (status != 0) {
         diagnostics::CrashAndTelemetry::log(
             diagnostics::LogLevel::Error,
@@ -1520,6 +1711,8 @@ bool AppDelegate::applicationDidFinishLaunching() {
         return expectedState == LifecycleState::Ready;
     }
 
+    m_mainThreadId = std::this_thread::get_id();
+    m_windowClosedDuringBootstrap.store(false, std::memory_order_release);
     configureFileUtils();
 
     ax::Director* director = ax::Director::getInstance();
@@ -1560,6 +1753,8 @@ bool AppDelegate::applicationDidFinishLaunching() {
         teardownSubsystems(m_assetValidationOk ? LifecycleState::Terminated : LifecycleState::Failed);
         return false;
     }
+
+    paintInitialDarkBootstrapFrame(director, renderView);
 
     gclient::ui::Win32DesktopBridge::instance().setInitialMuted(m_config.muteAudio);
     if (m_config.muteAudio) {
@@ -1625,24 +1820,40 @@ bool AppDelegate::applicationDidFinishLaunching() {
         return false;
     }
 
-    if (const std::string autoScript = firstNonEmptyEnv({"KESTREL_AUTOTEST_SCRIPT", "GCLIENT_AUTOTEST_SCRIPT"});
-        !autoScript.empty()) {
-        diagnostics::CrashAndTelemetry::log(
-            diagnostics::LogLevel::Info, "AutoTest", "Executing post-boot autotest script: %s", autoScript.c_str());
-        (void)executeBootstrapScript(engine, autoScript);
+    auto isClosingOrQuitting = [&]() noexcept {
+        return m_windowClosedDuringBootstrap.load(std::memory_order_acquire) ||
+               renderView->windowShouldClose() ||
+               m_lifecycleState.load(std::memory_order_acquire) == LifecycleState::ShuttingDown;
+    };
+
+    if (!isClosingOrQuitting()) {
+        if (const std::string autoScript = firstNonEmptyEnv({"KESTREL_AUTOTEST_SCRIPT", "GCLIENT_AUTOTEST_SCRIPT"});
+            !autoScript.empty()) {
+            diagnostics::CrashAndTelemetry::log(
+                diagnostics::LogLevel::Info, "AutoTest", "Executing post-boot autotest script: %s", autoScript.c_str());
+            (void)executeBootstrapScript(engine, autoScript);
+        }
     }
 
-    m_lifecycleState.store(LifecycleState::Ready, std::memory_order_release);
-    if (!m_config.skipHotupdate && !m_config.hotfixDir.empty()) {
-        update::AtomicHotUpdater updater(makeHotUpdaterConfig(m_config));
-        (void)updater.confirmStartupSuccess();
+    director->setNextDeltaTimeZero(true);
+
+    if (!isClosingOrQuitting()) {
+        LifecycleState initExpected = LifecycleState::Initializing;
+        m_lifecycleState.compare_exchange_strong(
+            initExpected, LifecycleState::Ready, std::memory_order_acq_rel);
+
+        if (!m_config.skipHotupdate && !m_config.hotfixDir.empty()) {
+            update::AtomicHotUpdater updater(makeHotUpdaterConfig(m_config));
+            (void)updater.confirmStartupSuccess();
+        }
+        reconcileInitialWindowLifecycleState(director, renderView);
     }
-    reconcileInitialWindowLifecycleState(director, renderView);
     return true;
 }
 
 void AppDelegate::applicationDidEnterBackground() {
-    if (m_lifecycleState.load(std::memory_order_acquire) != LifecycleState::Ready) {
+    if (m_lifecycleState.load(std::memory_order_acquire) != LifecycleState::Ready ||
+        m_bootstrappingLua.load(std::memory_order_acquire)) {
         m_pendingBackground.store(true, std::memory_order_release);
         m_pendingForeground.store(false, std::memory_order_release);
         return;
@@ -1652,7 +1863,8 @@ void AppDelegate::applicationDidEnterBackground() {
 }
 
 void AppDelegate::applicationWillEnterForeground() {
-    if (m_lifecycleState.load(std::memory_order_acquire) != LifecycleState::Ready) {
+    if (m_lifecycleState.load(std::memory_order_acquire) != LifecycleState::Ready ||
+        m_bootstrappingLua.load(std::memory_order_acquire)) {
         m_pendingForeground.store(true, std::memory_order_release);
         m_pendingBackground.store(false, std::memory_order_release);
         return;

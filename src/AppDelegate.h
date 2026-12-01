@@ -1,9 +1,11 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "compat/Axmol226Compat.h"
@@ -97,12 +99,18 @@ public:
     static AppDelegate* activeInstance() noexcept;
     static bool hasActiveInstance() noexcept;
     static bool isLifecycleReady() noexcept;
+    static bool isBootstrappingLua() noexcept;
 
     bool assetValidationSucceeded() const noexcept { return m_assetValidationOk; }
     const AppConfig& config() const noexcept { return m_config; }
 
 private:
     class FrameTicker;
+    class ScopedBootstrapKeepalive;
+
+    static void onStartupKeepaliveTick() noexcept;
+    void pumpStartupKeepaliveIfNeeded() noexcept;
+    void paintInitialDarkBootstrapFrame(ax::Director* director, ax::RenderViewImpl* renderView);
 
     void resolveBootstrapEnvironment();
     std::string resolveEntryScriptRelativePath() const;
@@ -125,7 +133,13 @@ private:
     bool                     m_assetValidationOk = false;
     std::vector<std::string> m_initialSearchPaths;
 
+    std::thread::id                       m_mainThreadId{};
+    std::chrono::steady_clock::time_point m_lastKeepalivePump{};
+    bool                                  m_inKeepalivePump = false;
+
     std::atomic<LifecycleState> m_lifecycleState{LifecycleState::Uninitialized};
+    std::atomic<bool>           m_bootstrappingLua{false};
+    std::atomic<bool>           m_windowClosedDuringBootstrap{false};
     std::atomic<bool>           m_nativeSubsystemsStopped{false};
     std::atomic<bool>           m_scriptEngineDestroyed{false};
     std::atomic<bool>           m_isInBackground{false};

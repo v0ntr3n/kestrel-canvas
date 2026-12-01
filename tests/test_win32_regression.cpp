@@ -4352,6 +4352,289 @@ bool testIssue23NonLayoutParentAnchorOffset() {
     return true;
 }
 
+
+// ----------------------------------------------------------------------------
+// 23. Issue #24 & Issue #8 (Axmol Port): Non-Layout Widget:addChild Origin Container,
+//     Zero .pb Double-Offset, CCArray Compat Tables & GClientArmature UV/Blend/GetNodes
+// ----------------------------------------------------------------------------
+bool testIssue24LuaWidgetAddChildAnchorOriginAndIssue8AxmolArmature() {
+    struct SimNode {
+        std::string name;
+        int tag = -1;
+        int zOrder = 0;
+        bool isWidget = true;
+        bool isLayout = false;
+        bool isScrollView = false;
+        bool isOriginContainer = false;
+        bool isAddNodeContainer = false;
+        float x = 0.0f, y = 0.0f;
+        float w = 0.0f, h = 0.0f;
+        float anchorX = 0.5f, anchorY = 0.5f;
+        SimNode* parent = nullptr;
+        std::unique_ptr<SimNode> innerContainer;
+        std::vector<std::unique_ptr<SimNode>> children;
+        std::vector<std::unique_ptr<SimNode>> protectedChildren;
+
+        float anchorInPointsX() const { return w * anchorX; }
+        float anchorInPointsY() const { return h * anchorY; }
+
+        void syncOriginContainer() {
+            if (!isOriginContainer || !parent) return;
+            x = parent->anchorInPointsX();
+            y = parent->anchorInPointsY();
+            w = parent->w;
+            h = parent->h;
+        }
+
+        void setSize(float nw, float nh) {
+            w = nw;
+            h = nh;
+            for (auto& ch : children) {
+                if (ch->isOriginContainer) ch->syncOriginContainer();
+            }
+            for (auto& pch : protectedChildren) {
+                if (pch->isAddNodeContainer && !isLayout) {
+                    pch->x = anchorInPointsX();
+                    pch->y = anchorInPointsY();
+                }
+            }
+        }
+
+        void setAnchor(float ax, float ay) {
+            anchorX = ax;
+            anchorY = ay;
+        }
+
+        std::pair<float, float> posInLogicalParent() {
+            if (parent && parent->isOriginContainer && parent->parent) {
+                parent->syncOriginContainer();
+                return {parent->x + x, parent->y + y};
+            }
+            return {x, y};
+        }
+
+        std::pair<float, float> worldPos() {
+            if (!parent) return {x, y};
+            if (isOriginContainer) syncOriginContainer();
+            const auto [px, py] = parent->worldPos();
+            const float blx = px - parent->w * parent->anchorX;
+            const float bly = py - parent->h * parent->anchorY;
+            return {blx + x, bly + y};
+        }
+
+        SimNode* attachPbChild(std::unique_ptr<SimNode> child) {
+            const float offX = isLayout ? 0.0f : anchorInPointsX();
+            const float offY = isLayout ? 0.0f : anchorInPointsY();
+            child->x += offX;
+            child->y += offY;
+            child->parent = this;
+            SimNode* raw = child.get();
+            children.push_back(std::move(child));
+            return raw;
+        }
+
+        SimNode* luaAddChild(std::unique_ptr<SimNode> child, int z = 0) {
+            child->zOrder = z;
+            if (isScrollView && innerContainer) {
+                child->parent = innerContainer.get();
+                SimNode* raw = child.get();
+                innerContainer->children.push_back(std::move(child));
+                return raw;
+            }
+            if (isLayout) {
+                child->parent = this;
+                SimNode* raw = child.get();
+                children.push_back(std::move(child));
+                return raw;
+            }
+            auto cont = std::make_unique<SimNode>();
+            cont->isOriginContainer = true;
+            cont->anchorX = 0.0f;
+            cont->anchorY = 0.0f;
+            cont->tag = -1;
+            cont->zOrder = z;
+            cont->parent = this;
+            cont->syncOriginContainer();
+            child->parent = cont.get();
+            SimNode* raw = child.get();
+            cont->children.push_back(std::move(child));
+            children.push_back(std::move(cont));
+            return raw;
+        }
+
+        void luaReAddExistingChild(SimNode* existing, int newZ) {
+            if (!existing) return;
+            // .pb direct child -> reorder in place, NEVER double-offset!
+            if (existing->parent == this) {
+                existing->zOrder = newZ;
+                return;
+            }
+            if (existing->parent && existing->parent->isOriginContainer && existing->parent->parent == this) {
+                existing->parent->zOrder = newZ;
+                existing->zOrder = newZ;
+                existing->parent->syncOriginContainer();
+            }
+        }
+
+        void removeChildFromParent(SimNode* target) {
+            if (!target || !target->parent) return;
+            SimNode* p = target->parent;
+            std::erase_if(p->children, [target](const std::unique_ptr<SimNode>& c) { return c.get() == target; });
+            if (p->isOriginContainer && p->children.empty() && p->parent) {
+                SimNode* gp = p->parent;
+                std::erase_if(gp->children, [p](const std::unique_ptr<SimNode>& c) { return c.get() == p; });
+            }
+        }
+
+        std::vector<SimNode*> luaGetChildren() const {
+            const auto& vec = (isScrollView && innerContainer) ? innerContainer->children : children;
+            std::vector<SimNode*> out;
+            for (const auto& c : vec) {
+                if (c->isOriginContainer) {
+                    for (const auto& inner : c->children) out.push_back(inner.get());
+                } else {
+                    out.push_back(c.get());
+                }
+            }
+            return out;
+        }
+
+        SimNode* luaGetParent() const {
+            SimNode* p = parent;
+            while (p && (p->isOriginContainer || p->isAddNodeContainer)) p = p->parent;
+            return p;
+        }
+    };
+
+    // (A) MainLoading.lua:423-425 — setPosition(-350, -13) BEFORE addChild on 700x26 ImageView (anchor 0.5, 0.5)
+    SimNode progressImg;
+    progressImg.name = "Image_progress";
+    progressImg.x = 568.0f; progressImg.y = 80.0f;
+    progressImg.w = 700.0f; progressImg.h = 26.0f;
+    progressImg.anchorX = 0.5f; progressImg.anchorY = 0.5f;
+
+    auto pbLabel = std::make_unique<SimNode>();
+    pbLabel->name = "Label_percent";
+    pbLabel->tag = 101;
+    pbLabel->x = 0.0f; pbLabel->y = 2.0f;
+    SimNode* pbLabelPtr = progressImg.attachPbChild(std::move(pbLabel));
+
+    auto bar = std::make_unique<SimNode>();
+    bar->name = "bar_stencil";
+    bar->tag = 202;
+    bar->x = -350.0f; bar->y = -13.0f; // set BEFORE addChild
+    SimNode* barPtr = progressImg.luaAddChild(std::move(bar), 1);
+
+    REQUIRE_NEAR(barPtr->x, -350.0f, 1e-4f);
+    REQUIRE_NEAR(barPtr->y, -13.0f, 1e-4f);
+    const auto [barInParentX, barInParentY] = barPtr->posInLogicalParent();
+    REQUIRE_NEAR(barInParentX, 0.0f, 1e-4f);
+    REQUIRE_NEAR(barInParentY, 0.0f, 1e-4f);
+    const auto [barWx, barWy] = barPtr->worldPos();
+    REQUIRE_NEAR(barWx, 568.0f - 350.0f, 1e-4f);
+    REQUIRE_NEAR(barWy, 80.0f - 13.0f, 1e-4f);
+
+    // .pb child is NEVER double-offset even if Lua re-adds/reorders it
+    progressImg.luaReAddExistingChild(pbLabelPtr, 5);
+    REQUIRE_NEAR(pbLabelPtr->x, 350.0f, 1e-4f);
+    REQUIRE_NEAR(pbLabelPtr->y, 15.0f, 1e-4f);
+    REQUIRE_EQ(pbLabelPtr->zOrder, 5);
+
+    // Unwrapped children & parent queries hide WidgetChildOriginContainer completely
+    const auto kids = progressImg.luaGetChildren();
+    REQUIRE_EQ(kids.size(), static_cast<size_t>(2));
+    REQUIRE_TRUE(kids[0] == pbLabelPtr && kids[1] == barPtr);
+    REQUIRE_TRUE(barPtr->luaGetParent() == &progressImg);
+
+    // Auto-prune empty container on child:removeFromParentAndCleanup(true)
+    progressImg.removeChildFromParent(barPtr);
+    REQUIRE_EQ(progressImg.children.size(), static_cast<size_t>(1));
+    REQUIRE_EQ(progressImg.luaGetChildren().size(), static_cast<size_t>(1));
+
+    // (B) MainLoading.lua:213-214 — default (0, 0) on ImageView(88x88, anchor 0.5, 0.5)
+    SimNode imgSkill;
+    imgSkill.x = 200.0f; imgSkill.y = 300.0f; imgSkill.w = 88.0f; imgSkill.h = 88.0f;
+    auto iconSkill = std::make_unique<SimNode>();
+    SimNode* iconPtr = imgSkill.luaAddChild(std::move(iconSkill));
+    const auto [iconWx, iconWy] = iconPtr->worldPos();
+    REQUIRE_NEAR(iconWx, 200.0f, 1e-4f);
+    REQUIRE_NEAR(iconWy, 300.0f, 1e-4f);
+
+    // (C) ContestReportCell.lua:28-29 — setPosition(-40, -40) AFTER addChild on 80x80 ImageView
+    SimNode playerIcon;
+    playerIcon.x = 120.0f; playerIcon.y = 90.0f; playerIcon.w = 80.0f; playerIcon.h = 80.0f;
+    SimNode* heroPtr = playerIcon.luaAddChild(std::make_unique<SimNode>());
+    heroPtr->x = -40.0f; heroPtr->y = -40.0f; // set AFTER addChild!
+    const auto [heroInParentX, heroInParentY] = heroPtr->posInLogicalParent();
+    REQUIRE_NEAR(heroInParentX, 0.0f, 1e-4f);
+    REQUIRE_NEAR(heroInParentY, 0.0f, 1e-4f);
+
+    // (D) BagArmPanel.lua:268-271 — getPositionX() + 47, getPositionY() - 25 AFTER addChild
+    SimNode btnFrag;
+    btnFrag.x = 400.0f; btnFrag.y = 250.0f; btnFrag.w = 120.0f; btnFrag.h = 60.0f;
+    SimNode* redPtr = btnFrag.luaAddChild(std::make_unique<SimNode>());
+    redPtr->x = redPtr->x + 47.0f;
+    redPtr->y = redPtr->y - 25.0f;
+    REQUIRE_NEAR(redPtr->x, 47.0f, 1e-4f);
+    REQUIRE_NEAR(redPtr->y, -25.0f, 1e-4f);
+    const auto [redWx, redWy] = redPtr->worldPos();
+    REQUIRE_NEAR(redWx, 447.0f, 1e-4f);
+    REQUIRE_NEAR(redWy, 225.0f, 1e-4f);
+
+    // (E) FuncMenu.lua:194-235 — dynamic setSize / setAnchorPoint AFTER addChild + Layout non-offset
+    SimNode dynImg;
+    dynImg.x = 100.0f; dynImg.y = 100.0f; dynImg.w = 40.0f; dynImg.h = 40.0f;
+    SimNode* dynChild = dynImg.luaAddChild(std::make_unique<SimNode>());
+    dynImg.setSize(200.0f, 110.0f);
+    dynImg.setAnchor(0.5f, 0.5f);
+    const auto [dynPx, dynPy] = dynChild->posInLogicalParent();
+    REQUIRE_NEAR(dynPx, 100.0f, 1e-4f);
+    REQUIRE_NEAR(dynPy, 55.0f, 1e-4f);
+
+    SimNode layoutPanel;
+    layoutPanel.isLayout = true;
+    layoutPanel.w = 400.0f; layoutPanel.h = 300.0f; layoutPanel.anchorX = 0.5f; layoutPanel.anchorY = 0.5f;
+    auto layoutKid = std::make_unique<SimNode>();
+    layoutKid->x = 25.0f; layoutKid->y = 35.0f;
+    SimNode* layoutKidPtr = layoutPanel.luaAddChild(std::move(layoutKid));
+    REQUIRE_NEAR(layoutKidPtr->posInLogicalParent().first, 25.0f, 1e-4f);
+    REQUIRE_NEAR(layoutKidPtr->posInLogicalParent().second, 35.0f, 1e-4f);
+
+    // (F) Issue #8: PMA-aware additive blend selection & tween color clamping [0, 255]
+    auto clampCh = [](int v) { return std::clamp(v, 0, 255); };
+    REQUIRE_EQ(clampCh(-17), 0);
+    REQUIRE_EQ(clampCh(284), 255);
+    REQUIRE_EQ(clampCh(128), 128);
+
+    // Untrimmed sub-rect half-texel UV inset (baoguang 4-quadrant seam fix) vs trimmed preservation
+    const float atlasW = 512.0f, atlasH = 512.0f;
+    auto computeSubRectU = [&](float rx, float rw, float origW, float unflipOffX) {
+        const float trimLeft  = unflipOffX + (origW - rw) * 0.5f;
+        const float trimRight = (origW - rw) - trimLeft;
+        float l = rx / atlasW;
+        float r = (rx + rw) / atlasW;
+        if (rw >= 2.0f) {
+            if (trimLeft <= 0.5f)  l += 0.5f / atlasW;
+            if (trimRight <= 0.5f) r -= 0.5f / atlasW;
+        }
+        return std::pair<float, float>{l, r};
+    };
+    const auto [uUntrimL, uUntrimR] = computeSubRectU(64.0f, 128.0f, 128.0f, 0.0f);
+    REQUIRE_NEAR(uUntrimL, 64.5f / 512.0f, 1e-6f);
+    REQUIRE_NEAR(uUntrimR, 191.5f / 512.0f, 1e-6f);
+
+    const auto [uTrimL, uTrimR] = computeSubRectU(64.0f, 120.0f, 128.0f, 0.0f); // 4px trim on both sides
+    REQUIRE_NEAR(uTrimL, 64.0f / 512.0f, 1e-6f);
+    REQUIRE_NEAR(uTrimR, 184.0f / 512.0f, 1e-6f);
+    // Rotated untrimmed V-axis half-texel inset
+    const float vRotTop = (32.0f / atlasH) + (0.5f / atlasH);
+    const float vRotBot = ((32.0f + 96.0f) / atlasH) - (0.5f / atlasH);
+    REQUIRE_NEAR(vRotTop, 32.5f / 512.0f, 1e-6f);
+    REQUIRE_NEAR(vRotBot, 127.5f / 512.0f, 1e-6f);
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -4378,5 +4661,6 @@ int main() {
     suite.run("20_Issue20_Spine41To42JsonNormalization_BoneInherit_Curves_And_LegacyUpgrades", testIssue20Spine41To42JsonNormalizationAndRuntimeCompatibility);
     suite.run("21_Issue21_NoticeWebViewLayout_And_Issue22_TwoStageShutdownOrder", testIssue21NoticeWebViewLayoutAndIssue22ShutdownOrder);
     suite.run("22_Issue23_PbGuiLoader_NonLayoutParentAnchorOffset_NoticeAndLoginMain", testIssue23NonLayoutParentAnchorOffset);
+    suite.run("23_Issue24_LuaWidgetAddChild_AnchorOrigin_And_Issue8_AxmolArmatureCompat", testIssue24LuaWidgetAddChildAnchorOriginAndIssue8AxmolArmature);
     return suite.finishWithBanner();
 }

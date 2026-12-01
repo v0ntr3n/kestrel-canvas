@@ -816,18 +816,35 @@ do
     if type(bpMod) ~= "table" then return end
     if not rawget(bpMod, "_patchedGClientBaseProxyResilience") then
       rawset(bpMod, "_patchedGClientBaseProxyResilience", true)
-      if type(bpMod._finishCheckDataAvailableSafe) ~= "function" and type(bpMod._moduleRequest) == "function" then
+      if type(bpMod._moduleRequest) == "function" then
         local origModReq = bpMod._moduleRequest
         bpMod._moduleRequest = function(self, ...)
           local net = g and g.network
-          if type(net) == "table" then net._activeProxyRequestOwner = self end
+          if type(net) == "table" then
+            net._activeProxyRequestOwner = self
+            net._activeProxyRequestGen = self._checkGen
+          end
           local argc, argv = select("#", ...), { ... }
           local ok, res = xpcall(function() return origModReq(self, _unpack(argv, 1, argc)) end, _tbHandler)
-          if type(net) == "table" and net._activeProxyRequestOwner == self then net._activeProxyRequestOwner = nil end
+          if type(net) == "table" and net._activeProxyRequestOwner == self then
+            net._activeProxyRequestOwner = nil
+            net._activeProxyRequestGen = nil
+          end
           if not ok then _resetProxyOnFailure(self, nil) end
 )LUA",
         R"LUA(
           return res
+        end
+      end
+      if type(bpMod._onModuleDataAvailable) == "function" then
+        local origOnModAvail = bpMod._onModuleDataAvailable
+        bpMod._onModuleDataAvailable = function(self, ret, ...)
+          local argc, argv = select("#", ...), { ... }
+          local ok, err = xpcall(function() return origOnModAvail(self, ret, _unpack(argv, 1, argc)) end, _tbHandler)
+          if not ok then
+            _logWarn("BaseProxy:_onModuleDataAvailable error: " .. tostring(err))
+            _resetProxyOnFailure(self, nil)
+          end
         end
       end
     end

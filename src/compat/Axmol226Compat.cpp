@@ -19,7 +19,9 @@ extern "C" {
 #include <cstdarg>
 #include <cstdio>
 #include <initializer_list>
+#include <mutex>
 #include <span>
+#include <unordered_map>
 
 namespace ax {
 
@@ -157,9 +159,13 @@ void TouchGroup::removeWidget(ax::ui::Widget* widget) {
     if (!widget) return;
     if (m_rootWidget && widget->getParent() == m_rootWidget) m_rootWidget->removeChild(widget, true);
     else if (widget->getParent() == this) removeChild(widget, true);
+    else if (m_rootWidget && widget->getParent() && widget->getParent()->getParent() == m_rootWidget) {
+        widget->removeFromParentAndCleanup(true);
+    }
 }
 
 ax::ui::Widget* TouchGroup::getWidgetByTag(int tag) {
+    if (tag == ax::Node::INVALID_TAG) return nullptr;
     ax::Node* root = m_rootWidget ? static_cast<ax::Node*>(m_rootWidget) : static_cast<ax::Node*>(this);
     return seekInContainer(
         root,
@@ -189,6 +195,250 @@ void TouchGroup::clearTouchStat() {
 }
 
 } // namespace ui
+
+namespace extension {
+
+namespace {
+
+struct SkinProtectedAccess : public cocostudio::Skin {
+    using ax::Sprite::_flippedX;
+    using ax::Sprite::_flippedY;
+    using ax::Sprite::_originalContentSize;
+    using ax::Sprite::_quad;
+    using ax::Sprite::_rect;
+    using ax::Sprite::_rectRotated;
+    using ax::Sprite::_renderMode;
+    using ax::Sprite::_texture;
+    using ax::Sprite::_textureAtlas;
+    using ax::Sprite::_unflippedOffsetPositionFromCenter;
+};
+
+struct ArmatureProtectedAccess : public cocostudio::Armature {
+    using ax::Node::_children;
+    using cocostudio::Armature::_blendFunc;
+};
+
+inline ax::BlendFunc resolvePremulAwareBlend(ax::BlendFunc func, bool hasPremulAlpha) noexcept {
+    if (func.dst == ax::backend::BlendFactor::ONE &&
+        (func.src == ax::backend::BlendFactor::ONE || func.src == ax::backend::BlendFactor::SRC_ALPHA)) {
+        func.src = hasPremulAlpha ? ax::backend::BlendFactor::ONE : ax::backend::BlendFactor::SRC_ALPHA;
+    }
+    return func;
+}
+
+} // namespace
+
+GClientArmature* GClientArmature::create() {
+    auto* arm = new GClientArmature();
+    if (arm->init()) {
+        arm->autorelease();
+        return arm;
+    }
+    delete arm;
+    return nullptr;
+}
+
+GClientArmature* GClientArmature::create(std::string_view name) {
+    auto* arm = new GClientArmature();
+    if (arm->init(name)) {
+        arm->autorelease();
+        return arm;
+    }
+    delete arm;
+    return nullptr;
+}
+
+GClientArmature* GClientArmature::create(std::string_view name, cocostudio::Bone* parentBone) {
+    auto* arm = new GClientArmature();
+    if (arm->init(name, parentBone)) {
+        arm->autorelease();
+        return arm;
+    }
+    delete arm;
+    return nullptr;
+}
+
+void GClientArmature::clampSkinSubRectUVs(cocostudio::Skin* skin) {
+    if (!skin) return;
+
+    const auto renderMode      = skin->*(&SkinProtectedAccess::_renderMode);
+    ax::TextureAtlas* texAtlas = skin->*(&SkinProtectedAccess::_textureAtlas);
+    ax::Texture2D* texture     = skin->*(&SkinProtectedAccess::_texture);
+    ax::Texture2D* tex         = (renderMode == ax::Sprite::RenderMode::QUAD_BATCHNODE && texAtlas)
+                                     ? texAtlas->getTexture()
+                                     : texture;
+    if (!tex) return;
+
+    const float atlasWidth  = static_cast<float>(tex->getPixelsWide());
+    const float atlasHeight = static_cast<float>(tex->getPixelsHigh());
+    if (atlasWidth <= 0.0f || atlasHeight <= 0.0f) return;
+
+    const ax::Rect& rect      = skin->*(&SkinProtectedAccess::_rect);
+    const bool rectRotated    = skin->*(&SkinProtectedAccess::_rectRotated);
+    const bool flippedX       = skin->*(&SkinProtectedAccess::_flippedX);
+    const bool flippedY       = skin->*(&SkinProtectedAccess::_flippedY);
+    const ax::Vec2& origSize  = skin->*(&SkinProtectedAccess::_originalContentSize);
+    const ax::Vec2& unflipOff = skin->*(&SkinProtectedAccess::_unflippedOffsetPositionFromCenter);
+    auto& quad                = skin->*(&SkinProtectedAccess::_quad);
+
+    const float scale       = AX_CONTENT_SCALE_FACTOR();
+    const ax::Rect rectPx   = AX_RECT_POINTS_TO_PIXELS(rect);
+    const float spanU       = rectRotated ? rectPx.size.height : rectPx.size.width;
+    const float spanV       = rectRotated ? rectPx.size.width : rectPx.size.height;
+    const bool isSubRect    = (rectPx.origin.x > 0.0f) || (rectPx.origin.y > 0.0f) ||
+                              (spanU < atlasWidth - 0.5f) || (spanV < atlasHeight - 0.5f);
+    if (!isSubRect) return;
+
+    const float origW = (origSize.width > 0.0f) ? origSize.width : skin->getContentSize().width;
+    const float origH = (origSize.height > 0.0f) ? origSize.height : skin->getContentSize().height;
+    const float trimLeftPx   = (unflipOff.x + (origW - rect.size.width) * 0.5f) * scale;
+    const float trimBottomPx = (unflipOff.y + (origH - rect.size.height) * 0.5f) * scale;
+    const float trimRightPx  = (origW - rect.size.width) * scale - trimLeftPx;
+    const float trimTopPx    = (origH - rect.size.height) * scale - trimBottomPx;
+
+    float left   = rectPx.origin.x / atlasWidth;
+    float right  = (rectPx.origin.x + spanU) / atlasWidth;
+    float top    = rectPx.origin.y / atlasHeight;
+    float bottom = (rectPx.origin.y + spanV) / atlasHeight;
+    const float halfU = 0.5f / atlasWidth;
+    const float halfV = 0.5f / atlasHeight;
+
+    if (rectRotated) {
+        if (spanU >= 2.0f) {
+            if (trimBottomPx <= 0.5f) left += halfU;
+            if (trimTopPx <= 0.5f) right -= halfU;
+        }
+        if (spanV >= 2.0f) {
+            if (trimLeftPx <= 0.5f) top += halfV;
+            if (trimRightPx <= 0.5f) bottom -= halfV;
+        }
+    } else {
+        if (spanU >= 2.0f) {
+            if (trimLeftPx <= 0.5f) left += halfU;
+            if (trimRightPx <= 0.5f) right -= halfU;
+        }
+        if (spanV >= 2.0f) {
+            if (trimTopPx <= 0.5f) top += halfV;
+            if (trimBottomPx <= 0.5f) bottom -= halfV;
+        }
+    }
+
+    if ((!rectRotated && flippedX) || (rectRotated && flippedY)) std::swap(left, right);
+    if ((!rectRotated && flippedY) || (rectRotated && flippedX)) std::swap(top, bottom);
+
+    if (rectRotated) {
+        quad.bl.texCoords.u = left;  quad.bl.texCoords.v = top;
+        quad.br.texCoords.u = left;  quad.br.texCoords.v = bottom;
+        quad.tl.texCoords.u = right; quad.tl.texCoords.v = top;
+        quad.tr.texCoords.u = right; quad.tr.texCoords.v = bottom;
+    } else {
+        quad.bl.texCoords.u = left;  quad.bl.texCoords.v = bottom;
+        quad.br.texCoords.u = right; quad.br.texCoords.v = bottom;
+        quad.tl.texCoords.u = left;  quad.tl.texCoords.v = top;
+        quad.tr.texCoords.u = right; quad.tr.texCoords.v = top;
+    }
+
+    if (texAtlas && renderMode == ax::Sprite::RenderMode::QUAD_BATCHNODE) {
+        const ssize_t idx = skin->getAtlasIndex();
+        if (idx >= 0 && static_cast<size_t>(idx) < texAtlas->getTotalQuads()) {
+            texAtlas->updateQuad(quad, idx);
+        }
+    }
+}
+
+void GClientArmature::clampArmatureBoneColorsRecursive(cocostudio::Armature* arm) {
+    if (!arm) return;
+    for (const auto& [_, bone] : arm->getBoneDic()) {
+        if (!bone) continue;
+        if (cocostudio::FrameData* td = bone->getTweenData()) {
+            const int cr = std::clamp(td->r, 0, 255);
+            const int cg = std::clamp(td->g, 0, 255);
+            const int cb = std::clamp(td->b, 0, 255);
+            const int ca = std::clamp(td->a, 0, 255);
+            if (cr != td->r || cg != td->g || cb != td->b || ca != td->a) {
+                td->r = cr;
+                td->g = cg;
+                td->b = cb;
+                td->a = ca;
+                bone->updateColor();
+            }
+        }
+        if (cocostudio::Armature* childArm = bone->getChildArmature()) {
+            clampArmatureBoneColorsRecursive(childArm);
+        }
+    }
+}
+
+void GClientArmature::update(float dt) {
+    cocostudio::Armature::update(dt);
+    clampArmatureBoneColorsRecursive(this);
+}
+
+void GClientArmature::drawArmatureCompatible(cocostudio::Armature* arm,
+                                             ax::Renderer* renderer,
+                                             const ax::Mat4& transform,
+                                             uint32_t flags) {
+    if (!arm) return;
+    auto& children            = arm->*(&ArmatureProtectedAccess::_children);
+    const ax::BlendFunc& armB = arm->*(&ArmatureProtectedAccess::_blendFunc);
+
+    for (auto* object : children) {
+        if (auto* bone = dynamic_cast<cocostudio::Bone*>(object)) {
+            ax::Node* node = bone->getDisplayRenderNode();
+            if (!node) continue;
+
+            switch (bone->getDisplayRenderNodeType()) {
+                case cocostudio::CS_DISPLAY_SPRITE: {
+                    auto* skin = static_cast<cocostudio::Skin*>(node);
+                    ax::Texture2D* tex = skin->getTexture();
+                    if (!tex) break;
+
+                    skin->updateTransform();
+                    clampSkinSubRectUVs(skin);
+
+                    const bool hasPma = skin->isOpacityModifyRGB() || tex->hasPremultipliedAlpha();
+                    const ax::BlendFunc boneFunc = bone->getBlendFunc();
+                    if (boneFunc.src != ax::BlendFunc::ALPHA_PREMULTIPLIED.src ||
+                        boneFunc.dst != ax::BlendFunc::ALPHA_PREMULTIPLIED.dst) {
+                        skin->setBlendFunc(resolvePremulAwareBlend(boneFunc, hasPma));
+                    } else if (armB == ax::BlendFunc::ALPHA_PREMULTIPLIED && !tex->hasPremultipliedAlpha()) {
+                        skin->setBlendFunc(ax::BlendFunc::ALPHA_NON_PREMULTIPLIED);
+                    } else {
+                        skin->setBlendFunc(resolvePremulAwareBlend(armB, hasPma));
+                    }
+                    skin->draw(renderer, transform, flags);
+                    break;
+                }
+                case cocostudio::CS_DISPLAY_ARMATURE: {
+                    if (auto* childArm = dynamic_cast<cocostudio::Armature*>(node)) {
+                        const ax::BlendFunc childBoneFunc = bone->getBlendFunc();
+                        const bool overrideChildBlend =
+                            (childBoneFunc.src != ax::BlendFunc::ALPHA_PREMULTIPLIED.src ||
+                             childBoneFunc.dst != ax::BlendFunc::ALPHA_PREMULTIPLIED.dst);
+                        const ax::BlendFunc prevBlend = childArm->getBlendFunc();
+                        if (overrideChildBlend) childArm->setBlendFunc(childBoneFunc);
+                        drawArmatureCompatible(childArm, renderer, transform, flags);
+                        if (overrideChildBlend) childArm->setBlendFunc(prevBlend);
+                    } else {
+                        node->draw(renderer, transform, flags);
+                    }
+                    break;
+                }
+                default:
+                    node->visit(renderer, transform, flags);
+                    break;
+            }
+        } else if (object) {
+            object->visit(renderer, transform, flags);
+        }
+    }
+}
+
+void GClientArmature::draw(ax::Renderer* renderer, const ax::Mat4& transform, uint32_t flags) {
+    drawArmatureCompatible(this, renderer, transform, flags);
+}
+
+} // namespace extension
 } // namespace ax
 
 namespace CocosDenshion {
@@ -535,13 +785,17 @@ void registerCompatClass(lua_State* L,
     lua_pop(L, 1);
 }
 
+constexpr size_t kMaxConvertedPathCacheEntries = 16384;
+std::mutex                                   g_convertedPathCacheMutex;
+uint64_t                                     g_convertedPathCacheEpoch = 0;
+std::unordered_map<std::string, std::string> g_convertedPathCache;
+
 } // namespace
 
 std::string ResolveConvertedAssetPath(const std::string& rawPath) {
     if (rawPath.empty()) return {};
     const std::string norm = gclient::assets::NormalizeAssetPath(rawPath);
-    auto* fu = ax::FileUtils::getInstance();
-    if (!fu || fu->isFileExist(norm)) return norm;
+    if (norm.empty()) return {};
 
     struct ExtRule { std::string_view suffix; size_t trimLen; const char* replacement; };
     static constexpr ExtRule kRules[] = {
@@ -551,14 +805,51 @@ std::string ResolveConvertedAssetPath(const std::string& rawPath) {
         {".plistb",  7, ".plist"},
         {".jsonb",   6, ".json"},
     };
+
+    const ExtRule* matchedRule = nullptr;
     for (const auto& r : kRules) {
         if (gclient::common::endsWithAsciiCI(norm, r.suffix)) {
-            std::string cand = norm.substr(0, norm.size() - r.trimLen) + r.replacement;
-            if (fu->isFileExist(cand)) return cand;
+            matchedRule = &r;
             break;
         }
     }
-    return norm;
+    // Fast-path: extensions with no conversion rule (.lua, .png, .pb, .xmlb, .json, .plist, .db, ...)
+    // never map to a different path and need zero filesystem probes here.
+    if (!matchedRule) return norm;
+
+    auto* fu = ax::FileUtils::getInstance();
+    if (!fu) return norm;
+
+    const bool     cacheable = !fu->isAbsolutePath(norm);
+    const uint64_t curEpoch  = cacheable ? gclient::assets::GetAssetLookupEpoch() : 0;
+    if (cacheable) {
+        std::lock_guard<std::mutex> lock(g_convertedPathCacheMutex);
+        if (g_convertedPathCacheEpoch != curEpoch) {
+            g_convertedPathCache.clear();
+            g_convertedPathCacheEpoch = curEpoch;
+        } else if (auto it = g_convertedPathCache.find(norm); it != g_convertedPathCache.end()) {
+            return it->second;
+        }
+    }
+
+    std::string result = norm;
+    if (!fu->isFileExist(norm)) {
+        std::string cand = norm.substr(0, norm.size() - matchedRule->trimLen) + matchedRule->replacement;
+        if (fu->isFileExist(cand)) {
+            result = std::move(cand);
+        }
+    }
+
+    if (cacheable) {
+        std::lock_guard<std::mutex> lock(g_convertedPathCacheMutex);
+        if (g_convertedPathCacheEpoch == curEpoch) {
+            if (g_convertedPathCache.size() >= kMaxConvertedPathCacheEntries) {
+                g_convertedPathCache.clear();
+            }
+            g_convertedPathCache[norm] = result;
+        }
+    }
+    return result;
 }
 
 void RegisterAxmol226CompatLuaBindings(lua_State* L) {
