@@ -66,14 +66,10 @@ public:
     void initProgram();
     void setBlurSize(float size);
     void listenBack2Foreground(cocos2d::CCObject* obj);
-    void draw(ax::Renderer* renderer, const ax::Mat4& transform, uint32_t flags) override;
 
 private:
     float m_blurSize = 0.0f;
 };
-
-// Registers RichText, RichElement, RichElementText, RichElementImage, and RichElementCustomNode Lua bindings.
-void RegisterRichTextBindings(lua_State* L);
 
 // Installs C++-injected Lua require/package.loaded resilience hooks for system.Network and core.BindableData.
 void InstallNetworkResilienceHook(lua_State* L);

@@ -181,6 +181,7 @@ bool readLuaVec2(lua_State* L, int idx, ax::Vec2& out) {
 }
 
 bool readLuaRect(lua_State* L, int idx, ax::Rect& out) {
+    if (idx > 0 && (lua_gettop(L) < idx || lua_isnil(L, idx))) return false;
     const int absIdx = lb::toAbsIndex(L, idx);
     if (lua_istable(L, absIdx)) {
         auto getNum = [&](int tblIdx, const char* k, int arrIdx, float& dst) -> bool {
@@ -417,15 +418,10 @@ bool SpriteBlur::initWithTexture(ax::Texture2D* texture, const ax::Rect& rect) {
 void SpriteBlur::initProgram() {}
 void SpriteBlur::setBlurSize(float size) { m_blurSize = size; }
 void SpriteBlur::listenBack2Foreground(ax::Object* /*obj*/) {}
-void SpriteBlur::draw(ax::Renderer* renderer, const ax::Mat4& transform, uint32_t flags) {
-    ax::Sprite::draw(renderer, transform, flags);
-}
 
 // ============================================================================
-// Lua Extension Entry Points (CCB & HTTP/Crypto)
+// Lua Extension Entry Points (HTTP/Crypto)
 // ============================================================================
-
-int tolua_extensions_ccb_open(lua_State* /*tolua_S*/) { return 1; }
 
 extern "C" int luaopen_lua_extensions(lua_State* L) {
     gclient::bindings::registerLuaHttpAndCrypto(L);
@@ -904,40 +900,6 @@ int hook_Director_getCurrentTime(lua_State* L) {
     return 1;
 }
 
-bool readLuaRectOpt(lua_State* L, int idx, ax::Rect& out) {
-    if (lua_gettop(L) < idx || lua_isnil(L, idx)) return false;
-    const int absIdx = lb::toAbsIndex(L, idx);
-    if (lua_istable(L, absIdx)) {
-        auto getNum = [&](const char* k, float defVal) -> float {
-            lua_getfield(L, absIdx, k);
-            const float v = lua_isnumber(L, -1) ? static_cast<float>(lua_tonumber(L, -1)) : defVal;
-            lua_pop(L, 1);
-            return v;
-        };
-        float rx = getNum("x", 0.0f), ry = getNum("y", 0.0f);
-        float rw = getNum("width", 0.0f), rh = getNum("height", 0.0f);
-        lua_getfield(L, absIdx, "origin");
-        if (lua_istable(L, -1)) {
-            lua_getfield(L, -1, "x"); if (lua_isnumber(L, -1)) rx = static_cast<float>(lua_tonumber(L, -1)); lua_pop(L, 1);
-            lua_getfield(L, -1, "y"); if (lua_isnumber(L, -1)) ry = static_cast<float>(lua_tonumber(L, -1)); lua_pop(L, 1);
-        }
-        lua_pop(L, 1);
-        lua_getfield(L, absIdx, "size");
-        if (lua_istable(L, -1)) {
-            lua_getfield(L, -1, "width");  if (lua_isnumber(L, -1)) rw = static_cast<float>(lua_tonumber(L, -1)); lua_pop(L, 1);
-            lua_getfield(L, -1, "height"); if (lua_isnumber(L, -1)) rh = static_cast<float>(lua_tonumber(L, -1)); lua_pop(L, 1);
-        }
-        lua_pop(L, 1);
-        out = ax::Rect(rx, ry, rw, rh);
-        return true;
-    }
-    if (auto* ptr = static_cast<ax::Rect*>(tolua_tousertype(L, absIdx, nullptr))) {
-        out = *ptr;
-        return true;
-    }
-    return false;
-}
-
 // --- Unified Safe Sprite & Scale9Sprite Creation Templates ---
 template <typename NodeT, lb::FixedName Tag>
 int hookCreateSpriteLike(lua_State* L) {
@@ -945,8 +907,8 @@ int hookCreateSpriteLike(lua_State* L) {
     if (lua_gettop(L) >= arg && !lua_isnil(L, arg)) {
         if (const char* rawPath = lua_tostring(L, arg); rawPath && *rawPath) {
             ax::Rect r2 = ax::Rect::ZERO, r3 = ax::Rect::ZERO;
-            const bool hasR2 = readLuaRectOpt(L, arg + 1, r2);
-            const bool hasR3 = readLuaRectOpt(L, arg + 2, r3);
+            const bool hasR2 = readLuaRect(L, arg + 1, r2);
+            const bool hasR3 = readLuaRect(L, arg + 2, r3);
             const std::string resolved = gclient::compat::ResolveConvertedAssetPath(rawPath);
             if (ax::FileUtils::getInstance()->isFileExist(resolved)) {
                 NodeT* obj = nullptr;
@@ -2189,7 +2151,73 @@ int hookWidgetLoadTexImpl(lua_State* L, CallFn&& call) {
 }
 
 int hook_ImageView_loadTexture(lua_State* L) {
-    return hookWidgetLoadTexImpl<ax::ui::ImageView>(L, [](auto* s, const std::string& p, auto rt) { s->loadTexture(p, rt); });
+    return hookWidgetLoadTexImpl<ax::ui::ImageView>(L, [](auto* s, const std::string& p, auto rt) {
+        bool fx = false;
+        bool fy = false;
+        if (auto* r = dynamic_cast<ax::ui::Scale9Sprite*>(s->getVirtualRenderer())) {
+            fx = r->isFlippedX();
+            fy = r->isFlippedY();
+        }
+        s->loadTexture(p, rt);
+        if (fx || fy) {
+            if (auto* r = dynamic_cast<ax::ui::Scale9Sprite*>(s->getVirtualRenderer())) {
+                if (fx) r->setFlippedX(true);
+                if (fy) r->setFlippedY(true);
+            }
+        }
+    });
+}
+
+int hook_ImageView_setFlippedX(lua_State* L) {
+    if (auto* self = lb::getAxObject<ax::ui::ImageView>(L, 1)) {
+        const bool flipped = lua_toboolean(L, 2) != 0;
+        self->setFlippedX(false);
+        if (auto* r = dynamic_cast<ax::ui::Scale9Sprite*>(self->getVirtualRenderer())) {
+            r->setFlippedX(flipped);
+        } else if (auto* sp = dynamic_cast<ax::Sprite*>(self->getVirtualRenderer())) {
+            sp->setFlippedX(flipped);
+        }
+    }
+    return 0;
+}
+
+int hook_ImageView_setFlippedY(lua_State* L) {
+    if (auto* self = lb::getAxObject<ax::ui::ImageView>(L, 1)) {
+        const bool flipped = lua_toboolean(L, 2) != 0;
+        self->setFlippedY(false);
+        if (auto* r = dynamic_cast<ax::ui::Scale9Sprite*>(self->getVirtualRenderer())) {
+            r->setFlippedY(flipped);
+        } else if (auto* sp = dynamic_cast<ax::Sprite*>(self->getVirtualRenderer())) {
+            sp->setFlippedY(flipped);
+        }
+    }
+    return 0;
+}
+
+int hook_ImageView_isFlippedX(lua_State* L) {
+    bool flipped = false;
+    if (auto* self = lb::getAxObject<ax::ui::ImageView>(L, 1)) {
+        if (auto* r = dynamic_cast<ax::ui::Scale9Sprite*>(self->getVirtualRenderer())) {
+            flipped = r->isFlippedX();
+        } else {
+            flipped = self->isFlippedX();
+        }
+    }
+    lua_pushboolean(L, flipped ? 1 : 0);
+    return 1;
+}
+
+int hook_ImageView_isFlippedY(lua_State* L) {
+    bool flipped = false;
+    if (auto* self = lb::getAxObject<ax::ui::ImageView>(L, 1)) {
+        if (auto* r = dynamic_cast<ax::ui::Scale9Sprite*>(self->getVirtualRenderer())) {
+            flipped = r->isFlippedY();
+        } else {
+            flipped = self->isFlippedY();
+        }
+    }
+    lua_pushboolean(L, flipped ? 1 : 0);
+    return 1;
 }
 
 int hook_ImageView_setTextureRect(lua_State* L) {
@@ -3078,6 +3106,12 @@ int hook_Text_enableShadow(lua_State* L) {
     return 0;
 }
 
+int hook_Text_getStringLength(lua_State* L) {
+    auto* self = lb::getAxObject<ax::ui::Text>(L, 1);
+    lua_pushinteger(L, self ? static_cast<lua_Integer>(self->getString().size()) : 0);
+    return 1;
+}
+
 void applyCompatShaderToNode(ax::Node* node, bool isGray, int depth = 0) {
     if (!node || depth > 5) return;
     if (auto* btn = dynamic_cast<ax::ui::Button*>(node)) {
@@ -3389,9 +3423,8 @@ bool ensureSpineAssetLoaded(CachedSpineAsset& entry) {
     if (entry.jsonPath.empty() || entry.atlasPath.empty()) return false;
 
     unsigned long atlasSize = 0;
-    gclient::assets::DecryptResult atlasDiag;
     std::unique_ptr<unsigned char[]> atlasBuf(
-        gclient::assets::LoadAndDecryptFileData(entry.atlasPath, &atlasSize, &atlasDiag));
+        gclient::assets::LoadAndDecryptFileData(entry.atlasPath, &atlasSize, nullptr));
     if (!atlasBuf || atlasSize == 0) {
         gclient::diagnostics::CrashAndTelemetry::log(
             gclient::diagnostics::LogLevel::Warn,
@@ -3433,9 +3466,8 @@ bool ensureSpineAssetLoaded(CachedSpineAsset& entry) {
     }
 
     unsigned long skelSize = 0;
-    gclient::assets::DecryptResult skelDiag;
     std::unique_ptr<unsigned char[]> skelBuf(
-        gclient::assets::LoadAndDecryptFileData(entry.jsonPath, &skelSize, &skelDiag));
+        gclient::assets::LoadAndDecryptFileData(entry.jsonPath, &skelSize, nullptr));
     if (!skelBuf || skelSize == 0) {
         gclient::diagnostics::CrashAndTelemetry::log(
             gclient::diagnostics::LogLevel::Warn,
@@ -4121,10 +4153,6 @@ void ResetLuaHelpersForSoftRestart(bool clearSpineCache) {
     if (clearSpineCache) g_spineCache.clear();
 }
 
-void RegisterRichTextBindings(lua_State* L) {
-    registerRichTextBindingsInternal(L);
-}
-
 void InstallNetworkResilienceHook(lua_State* L) {
     gclient::bindings::InstallNetworkResilienceHookImpl(L);
 }
@@ -4271,6 +4299,14 @@ void RegisterAssetLoaderHooks(lua_State* L) {
     static constexpr luaL_Reg kImageViewHooks[]  = {
         {"loadTexture", hook_ImageView_loadTexture},
         {"setTextureRect", hook_ImageView_setTextureRect},
+        {"setFlipX", hook_ImageView_setFlippedX},
+        {"setFlippedX", hook_ImageView_setFlippedX},
+        {"setFlipY", hook_ImageView_setFlippedY},
+        {"setFlippedY", hook_ImageView_setFlippedY},
+        {"isFlipX", hook_ImageView_isFlippedX},
+        {"isFlippedX", hook_ImageView_isFlippedX},
+        {"isFlipY", hook_ImageView_isFlippedY},
+        {"isFlippedY", hook_ImageView_isFlippedY},
     };
     static constexpr luaL_Reg kBatchNodeHooks[] = {{"create", hook_BatchNode_create}};
     static constexpr luaL_Reg kSpriteBatchNodeHooks[] = {
@@ -4314,6 +4350,7 @@ void RegisterAssetLoaderHooks(lua_State* L) {
         {"enableStroke", hookEnableOutline<ax::ui::Text>},
         {"disableStroke", hookDisableOutline<ax::ui::Text>},
         {"enableShadow", hook_Text_enableShadow},
+        {"getStringLength", hook_Text_getStringLength},
     };
 
     wrapMetatableMethods(L, "axui.ImageView", kImageViewHooks);

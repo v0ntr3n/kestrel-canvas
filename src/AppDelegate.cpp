@@ -50,6 +50,7 @@ extern char** environ;
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <mutex>
 #include <string>
@@ -400,6 +401,30 @@ void pauseAnimationAndAudio(ax::Director* director) {
     diagnostics::CrashAndTelemetry::flushLogs();
 }
 
+bool captureSceneScreenshot(const std::string& outName) {
+    if (outName.empty()) return false;
+    auto* director = ax::Director::getInstance();
+    auto* rv = director ? dynamic_cast<ax::RenderViewImpl*>(director->getRenderView()) : nullptr;
+    if (!director || isRenderViewZeroOrMinimized(rv)) return false;
+    auto* scene = director->getRunningScene();
+    if (!scene) return false;
+    const auto winSize = director->getWinSize();
+    if (!std::isfinite(winSize.width) || !std::isfinite(winSize.height) ||
+        winSize.width < 1.0f || winSize.height < 1.0f) {
+        return false;
+    }
+    auto* rt = ax::RenderTexture::create(
+        static_cast<int>(winSize.width),
+        static_cast<int>(winSize.height),
+        ax::backend::PixelFormat::RGBA8,
+        ax::backend::PixelFormat::D24S8);
+    if (!rt) return false;
+    rt->beginWithClear(0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0);
+    scene->visit();
+    rt->end();
+    return rt->saveToFile(outName, ax::Image::Format::PNG);
+}
+
 } // namespace
 
 class AppDelegate::FrameTicker final : public ax::Object {
@@ -429,25 +454,39 @@ public:
                 scene ? static_cast<std::size_t>(scene->getChildrenCount()) : 0u);
         } else if (s_frame == 90) {
             const std::string shotName = firstNonEmptyEnv({"KESTREL_SCREENSHOT_NAME", "GCLIENT_SCREENSHOT_NAME"});
-            if (shotName.empty()) return;
-            auto* director = ax::Director::getInstance();
-            auto* rv = director ? dynamic_cast<ax::RenderViewImpl*>(director->getRenderView()) : nullptr;
-            if (!director || isRenderViewZeroOrMinimized(rv)) return;
-            if (auto* scene = director->getRunningScene()) {
-                const auto winSize = director->getWinSize();
-                if (std::isfinite(winSize.width) && std::isfinite(winSize.height) &&
-                    winSize.width >= 1.0f && winSize.height >= 1.0f) {
-                    if (auto* rt = ax::RenderTexture::create(
-                            static_cast<int>(winSize.width),
-                            static_cast<int>(winSize.height),
-                            ax::backend::PixelFormat::RGBA8,
-                            ax::backend::PixelFormat::D24S8)) {
-                        rt->beginWithClear(0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0);
-                        scene->visit();
-                        rt->end();
-                        rt->saveToFile(shotName, ax::Image::Format::PNG);
+            if (!shotName.empty() && captureSceneScreenshot(shotName)) {
+                diagnostics::CrashAndTelemetry::log(
+                    diagnostics::LogLevel::Info, "AppDelegate", "Saved screenshot %s", shotName.c_str());
+            }
+        }
+
+        if ((s_frame % 10) == 0) {
+            static const std::string s_shotTriggerPath =
+                firstNonEmptyEnv({"KESTREL_SHOT_TRIGGER", "GCLIENT_SHOT_TRIGGER"});
+            if (!s_shotTriggerPath.empty()) {
+                const fs::path triggerFs = utf8ToFsPath(s_shotTriggerPath);
+                std::error_code ec;
+                if (fs::is_regular_file(triggerFs, ec)) {
+                    std::string outName;
+                    {
+                        std::ifstream ifs(triggerFs, std::ios::binary);
+                        std::getline(ifs, outName);
+                    }
+                    fs::remove(triggerFs, ec);
+                    if (outName.size() >= 3 &&
+                        static_cast<unsigned char>(outName[0]) == 0xEF &&
+                        static_cast<unsigned char>(outName[1]) == 0xBB &&
+                        static_cast<unsigned char>(outName[2]) == 0xBF) {
+                        outName.erase(0, 3);
+                    }
+                    const std::string_view trimmed = gclient::common::trimAscii(outName);
+                    outName.assign(trimmed.data(), trimmed.size());
+                    if (!outName.empty() && captureSceneScreenshot(outName)) {
                         diagnostics::CrashAndTelemetry::log(
-                            diagnostics::LogLevel::Info, "AppDelegate", "Saved screenshot %s", shotName.c_str());
+                            diagnostics::LogLevel::Info,
+                            "AppDelegate",
+                            "Saved on-demand screenshot %s",
+                            outName.c_str());
                     }
                 }
             }
@@ -1193,7 +1232,6 @@ void AppDelegate::registerLuaBindings(lua_State* L) {
 
     gclient::compat::RegisterAxmol226CompatLuaBindings(L);
 
-    tolua_extensions_ccb_open(L);
     tolua_GameTemplate_open(L);
     luaopen_lua_extensions(L);
     luaopen_amf3_extensions(L);

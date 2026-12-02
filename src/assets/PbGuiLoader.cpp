@@ -4,8 +4,6 @@
 #include "PlistbLoader.h"
 #include "XmlbArmatureLoader.h"
 #include "common/KestrelBinaryReader.h"
-#include "common/KestrelCrypto.h"
-#include "common/KestrelUtf8.h"
 #include "CSGUI.pb.h"
 #include "CSScene.pb.h"
 
@@ -345,8 +343,47 @@ std::string ResolveCsDataPath(const CSData& data,
     const auto texType = static_cast<cocos2d::ui::TextureResType>(data.resourcetype());
     if (outType) *outType = texType;
     if (!data.has_path() || data.path().empty()) return {};
-    return (texType == cocos2d::ui::UI_TEX_TYPE_PLIST) ? NormalizeAssetPath(data.path())
-                                                       : ResolveLocalAssetPath(data.path(), baseDir);
+    if (texType == cocos2d::ui::UI_TEX_TYPE_PLIST) {
+        return NormalizeAssetPath(data.path());
+    }
+
+    const std::string resolved = ResolveLocalAssetPath(data.path(), baseDir);
+    if (texType == cocos2d::ui::UI_TEX_TYPE_LOCAL && !DoesAssetOrTextureVariantExist(resolved)) {
+        if (auto* sfc = ax::SpriteFrameCache::getInstance()) {
+            const std::string& raw = data.path();
+            const std::string strippedHash = (!raw.empty() && raw[0] == '#') ? raw.substr(1) : raw;
+            if (!strippedHash.empty()) {
+                auto tryFrame = [&](const std::string& key) -> bool {
+                    return !key.empty() && sfc->getSpriteFrameByName(key) != nullptr;
+                };
+                if (tryFrame(strippedHash)) {
+                    if (outType) *outType = cocos2d::ui::UI_TEX_TYPE_PLIST;
+                    return strippedHash;
+                }
+                const std::string norm = NormalizeAssetPath(strippedHash);
+                if (norm != strippedHash && tryFrame(norm)) {
+                    if (outType) *outType = cocos2d::ui::UI_TEX_TYPE_PLIST;
+                    return norm;
+                }
+                if (norm.starts_with("res/")) {
+                    const std::string withoutRes = norm.substr(4);
+                    if (tryFrame(withoutRes)) {
+                        if (outType) *outType = cocos2d::ui::UI_TEX_TYPE_PLIST;
+                        return withoutRes;
+                    }
+                }
+                const size_t slash = norm.find_last_of('/');
+                if (slash != std::string::npos && slash + 1 < norm.size()) {
+                    const std::string base = norm.substr(slash + 1);
+                    if (tryFrame(base)) {
+                        if (outType) *outType = cocos2d::ui::UI_TEX_TYPE_PLIST;
+                        return base;
+                    }
+                }
+            }
+        }
+    }
+    return resolved;
 }
 
 bool CanLoadWidgetTexture(const std::string& path, cocos2d::ui::TextureResType rt) {
@@ -592,6 +629,8 @@ void ApplyButtonOptions(cocos2d::ui::Button* button,
     ApplyScale9CapAndSize(button, opt);
     if (button->getContentSize().equals(cocos2d::CCSizeZero) &&
         opt.has_normaldata() && !opt.normaldata().path().empty() &&
+        opt.normaldata().resourcetype() != 2 &&
+        !(opt.has_ignoresize() && opt.ignoresize()) &&
         opt.has_width() && opt.has_height() && opt.width() > 0.0f && opt.height() > 0.0f) {
         button->ignoreContentAdaptWithSize(false);
         button->setContentSize(cocos2d::CCSize(opt.width(), opt.height()));
@@ -635,9 +674,23 @@ void ApplyImageViewOptions(cocos2d::ui::ImageView* img,
     }
     if (img->getContentSize().equals(cocos2d::CCSizeZero) &&
         opt.has_filenamedata() && !opt.filenamedata().path().empty() &&
+        opt.filenamedata().resourcetype() != 2 &&
+        !(opt.has_ignoresize() && opt.ignoresize()) &&
         opt.has_width() && opt.has_height() && opt.width() > 0.0f && opt.height() > 0.0f) {
         img->ignoreContentAdaptWithSize(false);
         img->setContentSize(cocos2d::CCSize(opt.width(), opt.height()));
+    }
+    if (opt.has_flipx()) {
+        img->setFlippedX(false);
+        if (auto* r = dynamic_cast<ax::ui::Scale9Sprite*>(img->getVirtualRenderer())) {
+            r->setFlippedX(opt.flipx());
+        }
+    }
+    if (opt.has_flipy()) {
+        img->setFlippedY(false);
+        if (auto* r = dynamic_cast<ax::ui::Scale9Sprite*>(img->getVirtualRenderer())) {
+            r->setFlippedY(opt.flipy());
+        }
     }
 }
 
@@ -1437,12 +1490,8 @@ bool PbGuiLoader::LoadPlistSpriteFramesSafe(const std::string& plistPath,
 #if defined(GCLIENT_ENABLE_COCOS2DX) || !defined(GCLIENT_STANDALONE_BUILD)
     if (plistPath.empty()) return false;
 
-    CSData csData;
-    csData.set_resourcetype(0);
-    csData.set_path(plistPath);
-
     std::vector<std::string> candidates;
-    AppendUniquePath(candidates, ResolveCsDataPath(csData, baseDir, nullptr));
+    AppendUniquePath(candidates, ResolveLocalAssetPath(plistPath, baseDir));
     for (const std::string& c : BuildRelativeCandidatePaths(plistPath, baseDir)) {
         AppendUniquePath(candidates, c);
     }
@@ -1499,8 +1548,7 @@ cocos2d::ui::Widget* PbGuiLoader::WidgetFromPbFile(const std::string& fileName) 
     const std::string pbPath    = ReplaceFileExtension(normInput, ".pb");
 
     unsigned long  fileSize = 0;
-    DecryptResult  diag;
-    unsigned char* rawData = LoadAndDecryptFileData(pbPath, &fileSize, &diag);
+    unsigned char* rawData  = LoadAndDecryptFileData(pbPath, &fileSize, nullptr);
     if (!rawData || fileSize == 0) {
         cocos2d::CCLog("PbGuiLoader::WidgetFromPbFile: file[%s] not exist!", pbPath.c_str());
         delete[] rawData;
@@ -1677,8 +1725,7 @@ cocos2d::CCNode* PbGuiLoader::SceneFromPbFile(const std::string& fileName) {
     const std::string pbPath    = ReplaceFileExtension(normInput, ".pb");
 
     unsigned long  fileSize = 0;
-    DecryptResult  diag;
-    unsigned char* rawData = LoadAndDecryptFileData(pbPath, &fileSize, &diag);
+    unsigned char* rawData  = LoadAndDecryptFileData(pbPath, &fileSize, nullptr);
     if (!rawData || fileSize == 0) {
         cocos2d::CCLog("PbGuiLoader::SceneFromPbFile: file[%s] not exist!", pbPath.c_str());
         delete[] rawData;
