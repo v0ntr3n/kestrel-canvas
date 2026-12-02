@@ -286,6 +286,10 @@ private:
 
     void log(const std::string& level, const std::string& message) const;
     bool readBinaryFile(const std::string& path, std::vector<uint8_t>& outBytes) const;
+    bool performSharedHttpGet(const std::string& url,
+                              std::string& outBody,
+                              long& outHttpCode,
+                              std::string& outErr) const;
     void sendHTTPRequest(int eventId, const std::string& url, bool shouldSign);
     std::string buildQueryFromJson(const std::string& jsonParams) const;
     void startLoginAttempt(bool allowInteractiveRetryOnExpiredCache);

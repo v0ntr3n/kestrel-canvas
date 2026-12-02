@@ -171,7 +171,7 @@ std::string postQueryMap(const std::string& baseUrl,
 
     std::string response;
     char errBuf[CURL_ERROR_SIZE] = {};
-    gclient::http::configureCurlTlsAndTimeouts(curl, 5000, 12000, verifyPeer, caBundle);
+    gclient::http::configureCurlTlsAndTimeouts(curl, 5000, 12000, verifyPeer, caBundle, fullUrl);
     curl_easy_setopt(curl, CURLOPT_URL, fullUrl.c_str());
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, "");

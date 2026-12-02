@@ -47,6 +47,7 @@ extern "C" {
 #include <unistd.h>
 #endif
 
+#include "common/KestrelHttp.h"
 #include "TestHarness.h"
 
 #include <algorithm>
@@ -62,6 +63,7 @@ extern "C" {
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -5070,6 +5072,364 @@ bool testM3PlistbFallbackAndConditionalGameEndpointEnv() {
     return true;
 }
 
+bool testM3NetResilienceBaseProxyWarnAndLoopbackHttpResilience() {
+    // 26A: NetworkResilienceHook.h BaseProxy:_onModuleDataAvailable error must log via _emitCCLuaLog
+    // (never call undefined _logWarn nil global) and invoke _resetProxyOnFailure.
+    {
+        ScopedLuaVm vm(true);
+        REQUIRE_TRUE(vm.L != nullptr);
+        gclient::bindings::InstallNetworkResilienceHookImpl(vm.L);
+        REQUIRE_TRUE(vm.execChecked(R"LUA(
+            _G.__NR_LOGS = {}
+            _G.CCLuaLog = function(msg)
+                table.insert(_G.__NR_LOGS, tostring(msg))
+            end
+
+            local BaseProxy = {}
+            BaseProxy.__index = BaseProxy
+            function BaseProxy:new()
+                return setmetatable({ _isloading = true, _checkGen = 7 }, BaseProxy)
+            end
+            function BaseProxy:_moduleRequest() end
+            function BaseProxy:_onModuleDataAvailable()
+                error("simulated proxy decode boom")
+            end
+            package.preload["core.BaseProxy"] = function() return BaseProxy end
+
+            _G.g = {
+                loadingManager = {
+                    _dataLoadingShowCount = 1,
+                    _dataLoadingKeyMap = {},
+                    _checkHasLoadingKey = function() return false end,
+                    hideDataLoading = function(self) self._dataLoadingShowCount = 0 end,
+                },
+                network = {},
+            }
+            require("core.BaseProxy")
+            _G.__gclient_apply_net_resilience_sweep()
+
+            local bp = BaseProxy:new()
+            bp:_onModuleDataAvailable({ ok = true })
+            assert(bp._isloading == false, "BaseProxy failure must reset _isloading via _resetProxyOnFailure!")
+
+            local foundWarn = false
+            for _, line in ipairs(_G.__NR_LOGS) do
+                if string.find(line, "[NetResilience][Warn] BaseProxy:_onModuleDataAvailable error:", 1, true) and
+                   string.find(line, "simulated proxy decode boom", 1, true) then
+                    foundWarn = true
+                end
+            end
+            assert(foundWarn, "Expected _emitCCLuaLog warning for BaseProxy:_onModuleDataAvailable error!")
+        )LUA", "26A BaseProxy warn FAIL"));
+    }
+
+    // 26B: KestrelHttp.h EndpointRewritePolicy host extraction & loopback detection
+    REQUIRE_EQ(gclient::http::EndpointRewritePolicy::extractUrlHost("http://127.0.0.1:12412/phone/login"),
+               std::string("127.0.0.1"));
+    REQUIRE_EQ(gclient::http::EndpointRewritePolicy::extractUrlHost("http://LOCALHOST:8080/phone/login"),
+               std::string("localhost"));
+    REQUIRE_EQ(gclient::http::EndpointRewritePolicy::extractUrlHost("http://[::1]:12412/phone/login"),
+               std::string("[::1]"));
+    REQUIRE_EQ(gclient::http::EndpointRewritePolicy::extractUrlHost("https://[::1]/status"),
+               std::string("[::1]"));
+    REQUIRE_TRUE(gclient::http::EndpointRewritePolicy::isLoopbackUrl("http://127.0.0.1:12412/a"));
+    REQUIRE_TRUE(gclient::http::EndpointRewritePolicy::isIpv4LoopbackUrl("http://127.0.0.1:12412/a"));
+    REQUIRE_TRUE(gclient::http::EndpointRewritePolicy::isLoopbackUrl("http://localhost:8080/a"));
+    REQUIRE_TRUE(gclient::http::EndpointRewritePolicy::isIpv4LoopbackUrl("http://localhost:8080/a"));
+    REQUIRE_TRUE(gclient::http::EndpointRewritePolicy::isLoopbackUrl("http://[::1]:12412/a"));
+    REQUIRE_FALSE(gclient::http::EndpointRewritePolicy::isIpv4LoopbackUrl("http://[::1]:12412/a"));
+    REQUIRE_FALSE(gclient::http::EndpointRewritePolicy::isLoopbackUrl("http://example.com:8080/a"));
+
+    gclient::net::WinsockSession ws;
+    REQUIRE_TRUE(ws.isInitialized());
+
+    struct ScopedEnvVar {
+        std::string name;
+        bool hadPrev = false;
+        std::string prevVal;
+
+        ScopedEnvVar(std::string key, const std::string& val) : name(std::move(key)) {
+            if (const char* cur = std::getenv(name.c_str())) {
+                hadPrev = true;
+                prevVal = cur;
+            }
+            apply(val.c_str());
+        }
+        ~ScopedEnvVar() {
+            apply(hadPrev ? prevVal.c_str() : nullptr);
+        }
+        void apply(const char* v) {
+#ifdef _WIN32
+            ::_putenv_s(name.c_str(), v ? v : "");
+            ::SetEnvironmentVariableA(name.c_str(), v);
+#else
+            if (v) ::setenv(name.c_str(), v, 1);
+            else ::unsetenv(name.c_str());
+#endif
+        }
+        void set(const std::string& v) { apply(v.c_str()); }
+    };
+
+    auto drainHttpHeaders = [](SOCKET s) {
+        char buf[1024];
+        std::string acc;
+        for (int i = 0; i < 16; ++i) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(s, &rfds);
+            timeval tv{0, 200000};
+            if (::select(static_cast<int>(s + 1), &rfds, nullptr, nullptr, &tv) <= 0) break;
+            const int n = ::recv(s, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            acc.append(buf, static_cast<size_t>(n));
+            if (acc.find("\r\n\r\n") != std::string::npos) break;
+        }
+    };
+    auto sendHttpResponse = [&](SOCKET s, int code, const char* statusText, const std::string& body) {
+        drainHttpHeaders(s);
+        const std::string resp =
+            "HTTP/1.1 " + std::to_string(code) + " " + statusText +
+            "\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        size_t sent = 0;
+        while (sent < resp.size()) {
+            const int n = ::send(s, resp.data() + sent, static_cast<int>(resp.size() - sent), 0);
+            if (n <= 0) break;
+            sent += static_cast<size_t>(n);
+        }
+#ifdef _WIN32
+        ::shutdown(s, SD_SEND);
+#else
+        ::shutdown(s, SHUT_WR);
+#endif
+    };
+
+    ScopedTempDir workDir(fs::temp_directory_path() / "gclient_m3_loopback_http_test");
+    ScopedEnvVar envWritable("GCLIENT_WRITABLE_DIR", workDir.path.u8string());
+
+    // 26C: performCurlRequest bypasses broken HTTP_PROXY / http_proxy for loopback via CURLOPT_NOPROXY
+    {
+        ScopedEnvVar envProxyUpper("HTTP_PROXY", "http://127.0.0.1:1");
+        ScopedEnvVar envProxyLower("http_proxy", "http://127.0.0.1:1");
+        LoopbackTcpListener srv;
+        REQUIRE_TRUE(srv.bindEphemeral());
+        std::thread serverThread([&]() {
+            ScopedSocket conn = srv.acceptOne();
+            if (conn.fd != INVALID_SOCKET) {
+                sendHttpResponse(conn.fd, 200, "OK", "{\"noproxy\":1}");
+            }
+        });
+        const std::string url = "http://127.0.0.1:" + std::to_string(srv.port) + "/ping";
+        const auto res = gclient::http::performCurlRequest(
+            url, nullptr, (workDir.path / "sdk_cookies.txt").u8string(), 2000, 5000);
+        serverThread.join();
+        REQUIRE_TRUE(res.ok());
+        REQUIRE_EQ(res.statusCode, 200L);
+        REQUIRE_EQ(res.curlCode, CURLE_OK);
+        REQUIRE_EQ(res.body, std::string("{\"noproxy\":1}"));
+    }
+
+    // 26D: BtPlatformWin32 performSharedHttpGet retries, non-retry on HTTP 500, failure logs, and concurrency
+    bt::Platform* plat = bt::Platform::getInstance();
+    REQUIRE_TRUE(plat != nullptr);
+
+    std::mutex testMu;
+    std::vector<std::string> capturedLogs;
+    struct CallbackRecord {
+        int eventId = 0;
+        int statusCode = 0;
+        std::string payload;
+        std::chrono::steady_clock::time_point arrivedAt;
+    };
+    std::vector<CallbackRecord> capturedCallbacks;
+
+    auto restoreHooks = makeScopeExit([&]() {
+        plat->setCallbackHandler(nullptr);
+        plat->setLogHandler(nullptr);
+        gclient::http::clearSharedCookies((workDir.path / "sdk_cookies.txt").u8string());
+    });
+
+    plat->setLogHandler([&](const std::string& level, const std::string& message) {
+        std::lock_guard<std::mutex> lk(testMu);
+        capturedLogs.push_back("[" + level + "] " + message);
+    });
+    plat->setCallbackHandler([&](int eventId, int statusCode, const std::string& payload) {
+        std::lock_guard<std::mutex> lk(testMu);
+        capturedCallbacks.push_back(CallbackRecord{
+            eventId, statusCode, payload, std::chrono::steady_clock::now()});
+    });
+
+    plat->initSDK("{}");
+    plat->tickLoop();
+
+    auto waitForCallback = [&](int eventId, int timeoutMs, CallbackRecord& outRec) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (std::chrono::steady_clock::now() < deadline) {
+            plat->tickLoop();
+            {
+                std::lock_guard<std::mutex> lk(testMu);
+                for (auto it = capturedCallbacks.begin(); it != capturedCallbacks.end(); ++it) {
+                    if (it->eventId == eventId) {
+                        outRec = *it;
+                        capturedCallbacks.erase(it);
+                        return true;
+                    }
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+
+    ScopedEnvVar envMapi("KESTREL_MAPI_URL", "http://127.0.0.1:1");
+
+    // 26D.1: Transient loopback CURLE_GOT_NOTHING x2 -> succeeds on 3rd attempt
+    {
+        LoopbackTcpListener srv;
+        REQUIRE_TRUE(srv.bindEphemeral(8));
+        envMapi.set("http://127.0.0.1:" + std::to_string(srv.port));
+        std::atomic<int> acceptCount{0};
+        std::thread serverThread([&]() {
+            for (int i = 0; i < 3; ++i) {
+                ScopedSocket conn = srv.acceptOne();
+                if (conn.fd == INVALID_SOCKET) break;
+                const int n = ++acceptCount;
+                if (n < 3) {
+                    // Close immediately without HTTP bytes -> CURLE_GOT_NOTHING / CURLE_RECV_ERROR
+                    conn.reset();
+                } else {
+                    sendHttpResponse(conn.fd, 200, "OK", "{\"errornu\":\"0\",\"retry_ok\":true}");
+                }
+            }
+        });
+        plat->callUniversalWebFunction(bt::kGetServerlist, "serverlist", "{}");
+        CallbackRecord rec{};
+        const bool got = waitForCallback(bt::kGetServerlist, 5000, rec);
+        serverThread.join();
+        REQUIRE_TRUE(got);
+        REQUIRE_EQ(acceptCount.load(), 3);
+        REQUIRE_EQ(rec.statusCode, static_cast<int>(bt::kHttpSuccess));
+        REQUIRE_TRUE(rec.payload.find("\"retry_ok\":true") != std::string::npos);
+    }
+
+    // 26D.2: HTTP 500 (CURLE_OK) must NOT retry
+    {
+        LoopbackTcpListener srv;
+        REQUIRE_TRUE(srv.bindEphemeral(8));
+        envMapi.set("http://127.0.0.1:" + std::to_string(srv.port));
+        {
+            std::lock_guard<std::mutex> lk(testMu);
+            capturedLogs.clear();
+        }
+        std::atomic<int> acceptCount{0};
+        std::thread serverThread([&]() {
+            ScopedSocket conn = srv.acceptOne();
+            if (conn.fd != INVALID_SOCKET) {
+                ++acceptCount;
+                sendHttpResponse(conn.fd, 500, "Internal Server Error", "{\"errornu\":\"1\",\"errordesc\":\"boom\"}");
+            }
+        });
+        plat->callUniversalWebFunction(bt::kGetNotice, "notice", "{}");
+        CallbackRecord rec{};
+        const bool got = waitForCallback(bt::kGetNotice, 5000, rec);
+        serverThread.join();
+        REQUIRE_TRUE(got);
+        REQUIRE_EQ(acceptCount.load(), 1);
+        REQUIRE_EQ(rec.statusCode, static_cast<int>(bt::kHttpFailed));
+        bool sawLog = false;
+        {
+            std::lock_guard<std::mutex> lk(testMu);
+            for (const auto& line : capturedLogs) {
+                if (line.find("curl_code=0") != std::string::npos &&
+                    line.find("/phone/notice") != std::string::npos) {
+                    sawLog = true;
+                }
+            }
+        }
+        REQUIRE_TRUE(sawLog);
+    }
+
+    // 26D.3: Unbound loopback port -> CURLE_COULDNT_CONNECT logs exact curl_code and URL cleanly
+    {
+        unsigned int closedPort = 0;
+        {
+            LoopbackTcpListener tmp;
+            REQUIRE_TRUE(tmp.bindEphemeral());
+            closedPort = tmp.port;
+        }
+        envMapi.set("http://127.0.0.1:" + std::to_string(closedPort));
+        {
+            std::lock_guard<std::mutex> lk(testMu);
+            capturedLogs.clear();
+        }
+        plat->callUniversalWebFunction(bt::kGetVersion, "getversion", "{}");
+        CallbackRecord rec{};
+        const bool got = waitForCallback(bt::kGetVersion, 8000, rec);
+        REQUIRE_TRUE(got);
+        REQUIRE_EQ(rec.statusCode, static_cast<int>(bt::kHttpFailed));
+        const std::string expectedCode = "curl_code=" + std::to_string(static_cast<int>(CURLE_COULDNT_CONNECT));
+        bool sawFailureDiag = false;
+        {
+            std::lock_guard<std::mutex> lk(testMu);
+            for (const auto& line : capturedLogs) {
+                if (line.find(expectedCode) != std::string::npos &&
+                    line.find("/phone/getversion") != std::string::npos) {
+                    sawFailureDiag = true;
+                }
+            }
+        }
+        REQUIRE_TRUE(sawFailureDiag);
+    }
+
+    // 26D.4: s_cookieIoMutex must NOT be held across blocking performCurlRequest
+    {
+        LoopbackTcpListener slowSrv;
+        LoopbackTcpListener fastSrv;
+        REQUIRE_TRUE(slowSrv.bindEphemeral(4));
+        REQUIRE_TRUE(fastSrv.bindEphemeral(4));
+
+        std::thread slowThread([&]() {
+            ScopedSocket conn = slowSrv.acceptOne();
+            if (conn.fd != INVALID_SOCKET) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(800));
+                sendHttpResponse(conn.fd, 200, "OK", "{\"slow\":1}");
+            }
+        });
+        std::thread fastThread([&]() {
+            ScopedSocket conn = fastSrv.acceptOne();
+            if (conn.fd != INVALID_SOCKET) {
+                sendHttpResponse(conn.fd, 200, "OK", "{\"fast\":1}");
+            }
+        });
+
+        envMapi.set("http://127.0.0.1:" + std::to_string(slowSrv.port));
+        plat->callUniversalWebFunction(bt::kGetAppleReview, "applereview", "{}");
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+        envMapi.set("http://127.0.0.1:" + std::to_string(fastSrv.port));
+        const auto fastStart = std::chrono::steady_clock::now();
+        plat->callUniversalWebFunction(bt::kQuestion, "question", "{}");
+
+        CallbackRecord fastRec{};
+        CallbackRecord slowRec{};
+        const bool gotFast = waitForCallback(bt::kQuestion, 5000, fastRec);
+        const bool gotSlow = waitForCallback(bt::kGetAppleReview, 5000, slowRec);
+        slowThread.join();
+        fastThread.join();
+
+        REQUIRE_TRUE(gotFast);
+        REQUIRE_TRUE(gotSlow);
+        REQUIRE_EQ(fastRec.statusCode, static_cast<int>(bt::kHttpSuccess));
+        REQUIRE_EQ(slowRec.statusCode, static_cast<int>(bt::kHttpSuccess));
+        const auto fastMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            fastRec.arrivedAt - fastStart).count();
+        REQUIRE_TRUE(fastMs < 500);
+        REQUIRE_TRUE(fastRec.arrivedAt < slowRec.arrivedAt);
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -5099,5 +5459,6 @@ int main() {
     suite.run("23_Issue24_LuaWidgetAddChild_AnchorOrigin_And_Issue8_AxmolArmatureCompat", testIssue24LuaWidgetAddChildAnchorOriginAndIssue8AxmolArmature);
     suite.run("24_M1_SpriteBatchNodeCompat_And_NumberPlistPvrCczToPng", testM1SpriteBatchNodeCompatAndNumberPlistPvrCczToPng);
     suite.run("25_M3_PlistbStemAndDummyFallback_And_ConditionalGameEndpointEnv", testM3PlistbFallbackAndConditionalGameEndpointEnv);
+    suite.run("26_M3_NetResilienceBaseProxyWarn_And_LoopbackHttpResilience", testM3NetResilienceBaseProxyWarnAndLoopbackHttpResilience);
     return suite.finishWithBanner();
 }

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -71,6 +72,11 @@ bool parseJsonToConfigDocument(std::string_view jsonText, ConfigDocument& outDoc
     return true;
 }
 
+std::mutex& sdkCookieIoMutex() {
+    static auto* s_cookieIoMutex = new std::mutex();
+    return *s_cookieIoMutex;
+}
+
 std::string getSdkCookieJarPath() {
     std::string dir = readEnvUtf8("GCLIENT_WRITABLE_DIR");
     if (!dir.empty()) {
@@ -86,30 +92,14 @@ std::string getSdkCookieJarPath() {
     return "sdk_cookies.txt";
 }
 
-bool performSharedHttpGet(const std::string& url,
-                          std::string& outBody,
-                          long& outHttpCode,
-                          std::string& outErr) {
-    outBody.clear();
-    outHttpCode = 0;
-    outErr.clear();
-#if !GCLIENT_HTTP_HAS_CURL
-    (void)url;
-    outErr = "libcurl headers unavailable in standalone test build";
-    return false;
-#else
-    static std::mutex* s_cookieIoMutex = new std::mutex();
-    std::lock_guard<std::mutex> cookieLock(*s_cookieIoMutex);
-    const bool verifyPeer = !readEnvBool({"GCLIENT_INSECURE_TLS"}, false);
-    const std::string caBundle = firstNonEmptyEnv({"GCLIENT_CA_BUNDLE", "CURL_CA_BUNDLE"});
-    auto res = gclient::http::performCurlRequest(
-        url, nullptr, getSdkCookieJarPath(), 10000, 20000, verifyPeer, caBundle);
-    outBody = std::move(res.body);
-    outHttpCode = res.statusCode;
-    outErr = std::move(res.error);
-    return res.ok();
-#endif
+#if GCLIENT_HTTP_HAS_CURL
+bool isTransientLoopbackCurlError(CURLcode code) noexcept {
+    return code == CURLE_COULDNT_CONNECT ||
+           code == CURLE_RECV_ERROR ||
+           code == CURLE_SEND_ERROR ||
+           code == CURLE_GOT_NOTHING;
 }
+#endif
 
 bool decryptDesConfigBuffer(const uint8_t* rawBytes, size_t rawSize, std::string& outJson) {
     if (rawSize <= 8 || std::memcmp(rawBytes, "F0F0F0F0", 8) != 0 || ((rawSize - 8) % 8) != 0) {
@@ -393,6 +383,78 @@ bool Platform::readBinaryFile(const std::string& path, std::vector<uint8_t>& out
         outBytes.resize(len);
     }
     return true;
+}
+
+bool Platform::performSharedHttpGet(const std::string& url,
+                                    std::string& outBody,
+                                    long& outHttpCode,
+                                    std::string& outErr) const {
+    outBody.clear();
+    outHttpCode = 0;
+    outErr.clear();
+#if !GCLIENT_HTTP_HAS_CURL
+    (void)url;
+    outErr = "libcurl headers unavailable in standalone test build";
+    return false;
+#else
+    std::string cookieJarPath;
+    {
+        std::lock_guard<std::mutex> cookieLock(sdkCookieIoMutex());
+        cookieJarPath = getSdkCookieJarPath();
+    }
+    const bool verifyPeer = !readEnvBool({"GCLIENT_INSECURE_TLS"}, false);
+    const std::string caBundle = firstNonEmptyEnv({"GCLIENT_CA_BUNDLE", "CURL_CA_BUNDLE"});
+    const bool isLoopback = gclient::http::EndpointRewritePolicy::isLoopbackUrl(url);
+    const long connectTimeoutMs = isLoopback ? 3000L : 10000L;
+    constexpr long totalTimeoutMs = 20000L;
+    const int maxAttempts = isLoopback ? 3 : 1;
+    static constexpr std::array<int, 2> kBackoffMs = {50, 150};
+
+    CURLcode lastCurlCode = CURLE_OK;
+    int attemptsMade = 0;
+    for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
+        if (shuttingDown_.load()) {
+            outErr = "Platform shutting down";
+            return false;
+        }
+        attemptsMade = attempt;
+        auto res = gclient::http::performCurlRequest(
+            url, nullptr, cookieJarPath, connectTimeoutMs, totalTimeoutMs, verifyPeer, caBundle);
+        if (res.ok()) {
+            outBody = std::move(res.body);
+            outHttpCode = res.statusCode;
+            outErr.clear();
+            return true;
+        }
+        lastCurlCode = res.curlCode;
+        outBody = std::move(res.body);
+        outHttpCode = res.statusCode;
+        outErr = std::move(res.error);
+
+        if (!isLoopback ||
+            lastCurlCode == CURLE_OK ||
+            !isTransientLoopbackCurlError(lastCurlCode) ||
+            attempt == maxAttempts) {
+            break;
+        }
+        log("debug",
+            "Transient loopback HTTP GET failure (attempt " + std::to_string(attempt) + "/" +
+                std::to_string(maxAttempts) + ", curl_code=" +
+                std::to_string(static_cast<int>(lastCurlCode)) + ") url=" + url + "; retrying");
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(kBackoffMs[static_cast<size_t>(attempt - 1)]));
+    }
+
+    const char* curlErrStr = curl_easy_strerror(lastCurlCode);
+    log("release",
+        "HTTP GET failed url=" + url +
+            " curl_code=" + std::to_string(static_cast<int>(lastCurlCode)) +
+            " (" + (curlErrStr ? curlErrStr : "unknown") + ")" +
+            " http_code=" + std::to_string(outHttpCode) +
+            " attempts=" + std::to_string(attemptsMade) +
+            (outErr.empty() ? "" : (" error=" + outErr)));
+    return false;
+#endif
 }
 
 std::string Platform::resolveConfigPath(const std::string& relativePath) const {
@@ -806,13 +868,18 @@ void Platform::logout() {
         pid_.clear();
         sessionToken_.clear();
     }
-    if (const std::string cookieJar = getSdkCookieJarPath(); !cookieJar.empty()) {
-        std::error_code ec;
-        std::filesystem::remove(utf8ToFsPath(cookieJar), ec);
-    }
+    {
+        std::lock_guard<std::mutex> cookieLock(sdkCookieIoMutex());
+        const std::string cookieJar = getSdkCookieJarPath();
 #if GCLIENT_HTTP_HAS_CURL
-    gclient::http::clearSharedCookies();
+        gclient::http::clearSharedCookies(cookieJar);
+#else
+        if (!cookieJar.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(utf8ToFsPath(cookieJar), ec);
+        }
 #endif
+    }
 
     static constexpr const char* kLogoutOkJson =
         "{\"errornu\":\"0\",\"errordesc\":\"ok\",\"code\":0}";

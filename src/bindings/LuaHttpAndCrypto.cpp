@@ -1169,7 +1169,8 @@ private:
                     effectiveConnectSec * 1000L,
                     static_cast<long>((std::max)(1, snap.timeoutRead)) * 1000L,
                     verifyPeer,
-                    caBundle);
+                    caBundle,
+                    snap.effectiveUrl);
 
                 curl_easy_setopt(curl, CURLOPT_URL, snap.effectiveUrl.c_str());
                 curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);

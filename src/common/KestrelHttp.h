@@ -7,9 +7,9 @@
 #include <array>
 #include <filesystem>
 #include <mutex>
-#include "common/KestrelUtf8.h"
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -90,11 +90,47 @@ struct EndpointRewritePolicy {
         size_t s = (p == std::string_view::npos) ? 0 : (p + 3);
         size_t slash = url.find_first_of("/?#", s);
         size_t end = (slash == std::string_view::npos) ? url.size() : slash;
-        size_t colon = url.substr(s, end - s).find(':');
-        size_t hEnd = (colon == std::string_view::npos) ? end : (s + colon);
         if (hostStart) *hostStart = s;
         if (hostEnd) *hostEnd = end;
+        std::string_view auth = url.substr(s, end - s);
+        if (size_t at = auth.rfind('@'); at != std::string_view::npos) {
+            s += at + 1;
+            auth = url.substr(s, end - s);
+        }
+        size_t hEnd = end;
+        if (!auth.empty() && auth.front() == '[') {
+            size_t closeBracket = auth.find(']');
+            if (closeBracket != std::string_view::npos) {
+                hEnd = s + closeBracket + 1;
+            }
+        } else {
+            size_t colon = auth.find(':');
+            if (colon != std::string_view::npos) {
+                hEnd = s + colon;
+            }
+        }
         return gclient::common::toLowerAscii(url.substr(s, hEnd - s));
+    }
+
+    static inline bool isIpv4LoopbackHost(std::string_view host) noexcept {
+        return gclient::common::equalsAsciiCI(host, "127.0.0.1") ||
+               gclient::common::equalsAsciiCI(host, "localhost");
+    }
+
+    static inline bool isLoopbackHost(std::string_view host) noexcept {
+        return isIpv4LoopbackHost(host) ||
+               gclient::common::equalsAsciiCI(host, "[::1]") ||
+               gclient::common::equalsAsciiCI(host, "::1");
+    }
+
+    static inline bool isLoopbackUrl(std::string_view url) {
+        if (url.empty()) return false;
+        return isLoopbackHost(extractUrlHost(url));
+    }
+
+    static inline bool isIpv4LoopbackUrl(std::string_view url) {
+        if (url.empty()) return false;
+        return isIpv4LoopbackHost(extractUrlHost(url));
     }
 
     static inline std::string rewriteToBase(std::string_view url, std::string_view overrideBase) {
@@ -121,7 +157,8 @@ inline void configureCurlTlsAndTimeouts(
     long connectTimeoutMs = 5000,
     long totalTimeoutMs = 15000,
     bool verifyPeer = true,
-    const std::string& caBundle = {})
+    const std::string& caBundle = {},
+    std::string_view url = {})
 {
     if (!curl) return;
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -129,6 +166,15 @@ inline void configureCurlTlsAndTimeouts(
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, connectTimeoutMs);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, totalTimeoutMs);
+    if (!url.empty()) {
+        const std::string host = EndpointRewritePolicy::extractUrlHost(url);
+        if (EndpointRewritePolicy::isLoopbackHost(host)) {
+            curl_easy_setopt(curl, CURLOPT_NOPROXY, "127.0.0.1,localhost,::1");
+            if (EndpointRewritePolicy::isIpv4LoopbackHost(host)) {
+                curl_easy_setopt(curl, CURLOPT_IPRESOLVE, static_cast<long>(CURL_IPRESOLVE_V4));
+            }
+        }
+    }
 #ifdef CURLSSLOPT_NATIVE_CA
     curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
 #endif
@@ -146,6 +192,7 @@ inline void configureCurlTlsAndTimeouts(
 
 struct SimpleHttpResponse {
     long statusCode = 0;
+    CURLcode curlCode = CURLE_OK;
     std::string body;
     std::string headers;
     std::string error;
@@ -164,6 +211,16 @@ inline size_t appendWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata
 inline std::mutex& cookieShareMutex() {
     static std::mutex s_mtx;
     return s_mtx;
+}
+
+inline std::mutex& cookieFileMutex() {
+    static std::mutex s_mtx;
+    return s_mtx;
+}
+
+inline std::unordered_set<std::string>& loadedCookieJarPaths() {
+    static std::unordered_set<std::string> s_loaded;
+    return s_loaded;
 }
 
 inline void curlShareLockCb(CURL*, curl_lock_data, curl_lock_access, void*) {
@@ -189,8 +246,14 @@ inline CURLSH* sharedCookieJarHandle() {
     return s_share;
 }
 
-inline void clearSharedCookies() {
+inline void clearSharedCookies(const std::string& cookieJarPathToRemove = {}) {
     ensureCurlGlobalInit();
+    std::lock_guard<std::mutex> fileLk(detail::cookieFileMutex());
+    detail::loadedCookieJarPaths().clear();
+    if (!cookieJarPathToRemove.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(gclient::utf8::utf8ToFsPath(cookieJarPathToRemove), ec);
+    }
     if (CURL* c = curl_easy_init()) {
         if (CURLSH* sh = sharedCookieJarHandle()) {
             curl_easy_setopt(c, CURLOPT_SHARE, sh);
@@ -206,10 +269,19 @@ inline void attachSharedCookieEngine(CURL* curl, const std::string& cookieJarPat
         curl_easy_setopt(curl, CURLOPT_SHARE, sh);
     }
     if (!cookieJarPath.empty()) {
-        std::error_code ec;
-        const auto parent = gclient::utf8::utf8ToFsPath(cookieJarPath).parent_path();
-        if (!parent.empty()) std::filesystem::create_directories(parent, ec);
-        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, cookieJarPath.c_str());
+        bool loadJarFileOnce = false;
+        {
+            std::lock_guard<std::mutex> fileLk(detail::cookieFileMutex());
+            std::error_code ec;
+            const auto parent = gclient::utf8::utf8ToFsPath(cookieJarPath).parent_path();
+            if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+            auto& loaded = detail::loadedCookieJarPaths();
+            if (loaded.find(cookieJarPath) == loaded.end()) {
+                loadJarFileOnce = true;
+                loaded.insert(cookieJarPath);
+            }
+        }
+        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, loadJarFileOnce ? cookieJarPath.c_str() : "");
         curl_easy_setopt(curl, CURLOPT_COOKIEJAR, cookieJarPath.c_str());
     } else {
         curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
@@ -229,10 +301,11 @@ inline SimpleHttpResponse performCurlRequest(
     SimpleHttpResponse res;
     CURL* curl = curl_easy_init();
     if (!curl) {
+        res.curlCode = CURLE_OUT_OF_MEMORY;
         res.error = "curl_easy_init failed";
         return res;
     }
-    configureCurlTlsAndTimeouts(curl, connectTimeoutMs, totalTimeoutMs, verifyPeer, caBundle);
+    configureCurlTlsAndTimeouts(curl, connectTimeoutMs, totalTimeoutMs, verifyPeer, caBundle, url);
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &detail::appendWriteCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &res.body);
@@ -244,13 +317,21 @@ inline SimpleHttpResponse performCurlRequest(
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postBody->data());
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(postBody->size()));
     }
+    char errBuf[CURL_ERROR_SIZE] = {};
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errBuf);
     CURLcode code = curl_easy_perform(curl);
+    res.curlCode = code;
     if (code != CURLE_OK) {
-        res.error = curl_easy_strerror(code);
+        res.error = (errBuf[0] != '\0') ? std::string(errBuf) : std::string(curl_easy_strerror(code));
     } else {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &res.statusCode);
     }
-    curl_easy_cleanup(curl);
+    if (!cookieJarPath.empty()) {
+        std::lock_guard<std::mutex> fileLk(detail::cookieFileMutex());
+        curl_easy_cleanup(curl);
+    } else {
+        curl_easy_cleanup(curl);
+    }
     return res;
 }
 #endif
