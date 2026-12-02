@@ -399,7 +399,16 @@ GClientArmature* GClientArmature::create() {
 
 GClientArmature* GClientArmature::create(std::string_view name) {
     auto* arm = new GClientArmature();
-    if (arm->init(name)) {
+    auto* mgr = cocostudio::ArmatureDataManager::getInstance();
+    const bool hasData = !name.empty() && mgr && mgr->getArmatureData(name) != nullptr;
+    if (!hasData && !name.empty()) {
+        gclient::diagnostics::CrashAndTelemetry::log(
+            gclient::diagnostics::LogLevel::Warn,
+            "GClientArmature",
+            "Missing ArmatureData for '%.*s'; falling back to empty placeholder armature",
+            static_cast<int>(name.size()), name.data());
+    }
+    if (hasData ? arm->init(name) : arm->init()) {
         arm->autorelease();
         return arm;
     }
@@ -409,7 +418,16 @@ GClientArmature* GClientArmature::create(std::string_view name) {
 
 GClientArmature* GClientArmature::create(std::string_view name, cocostudio::Bone* parentBone) {
     auto* arm = new GClientArmature();
-    if (arm->init(name, parentBone)) {
+    auto* mgr = cocostudio::ArmatureDataManager::getInstance();
+    const bool hasData = !name.empty() && mgr && mgr->getArmatureData(name) != nullptr;
+    if (!hasData && !name.empty()) {
+        gclient::diagnostics::CrashAndTelemetry::log(
+            gclient::diagnostics::LogLevel::Warn,
+            "GClientArmature",
+            "Missing ArmatureData for '%.*s' (with parentBone); falling back to empty placeholder armature",
+            static_cast<int>(name.size()), name.data());
+    }
+    if (hasData ? arm->init(name, parentBone) : arm->init()) {
         arm->autorelease();
         return arm;
     }
