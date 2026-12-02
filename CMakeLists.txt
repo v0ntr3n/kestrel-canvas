@@ -494,6 +494,7 @@ if(GCLIENT_BUILD_TESTS)
             src/platform/AccountAuthProvider.cpp
             src/platform/BtPlatformWin32.cpp
             src/platform/tolua_Platform.cpp
+            src/ui/Win32DesktopBridge.cpp
             src/ui/ZYWebViewWin32.cpp
             src/update/AtomicHotUpdater.cpp
             src/diagnostics/CrashAndTelemetry.cpp
@@ -503,7 +504,7 @@ if(GCLIENT_BUILD_TESTS)
         LIBS
             luajit ZLIB::ZLIB SQLite::SQLite3 CURL::libcurl OpenSSL::SSL OpenSSL::Crypto
         WIN32_LIBS
-            ws2_32 bcrypt crypt32 dbghelp psapi user32 gdi32 advapi32 shell32
+            ws2_32 bcrypt crypt32 dbghelp psapi user32 gdi32 advapi32 shell32 comdlg32
     )
 
     gclient_add_cpp_test(gclient_luajit_abi_tests

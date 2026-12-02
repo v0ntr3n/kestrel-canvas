@@ -1,10 +1,14 @@
 #include "ui/Win32DesktopBridge.h"
 #include "ui/ZYWebViewWin32.h"
+#if !defined(GCLIENT_STANDALONE_BUILD)
 #include "AppDelegate.h"
+#endif
 #include "common/KestrelUtf8.h"
 #include "diagnostics/CrashAndTelemetry.h"
 #include "platform/BtPlatformWin32.h"
+#if !defined(GCLIENT_STANDALONE_BUILD)
 #include "SimpleAudioEngine.h"
+#endif
 
 #include <cmath>
 
@@ -17,6 +21,7 @@ namespace gclient::ui {
 namespace {
 
 #ifdef _WIN32
+#if !defined(GCLIENT_STANDALONE_BUILD)
 void syncViewportOnClientResize(cocos2d::CCEGLView* eglView, int clientW, int clientH) {
     if (!eglView || clientW <= 0 || clientH <= 0) return;
 
@@ -76,6 +81,7 @@ void logMouseRoutingTrace(HWND hwnd, const char* eventName, WPARAM wParam, LPARA
         frameSz.width, frameSz.height, zoom, designSz.width, designSz.height,
         vp.origin.x, vp.origin.y, vp.size.width, vp.size.height, glX, glY);
 }
+#endif // !defined(GCLIENT_STANDALONE_BUILD)
 #endif
 
 } // namespace
@@ -119,12 +125,17 @@ void Win32DesktopBridge::detach() {
 LRESULT CALLBACK Win32DesktopBridge::subclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto& self = Win32DesktopBridge::instance();
     WNDPROC orig = self.m_origProc;
+#if !defined(GCLIENT_STANDALONE_BUILD)
     const bool readyForInput =
         !gclient::AppDelegate::hasActiveInstance() ||
         (gclient::AppDelegate::isLifecycleReady() && !gclient::AppDelegate::isBootstrappingLua());
     auto traceMouseIfEnabled = [&](const char* eventName) {
         if (self.isInputTraceEnabled()) logMouseRoutingTrace(hwnd, eventName, wParam, lParam);
     };
+#else
+    const bool readyForInput = true;
+    auto traceMouseIfEnabled = [](const char*) {};
+#endif
 
     switch (msg) {
         case WM_DESTROY:
@@ -177,6 +188,7 @@ LRESULT CALLBACK Win32DesktopBridge::subclassProc(HWND hwnd, UINT msg, WPARAM wP
             const int clientW = static_cast<int>(LOWORD(lParam));
             const int clientH = static_cast<int>(HIWORD(lParam));
             if (auto* wv = ZYWebViewWin32::getInstance()) wv->onParentResized(clientW, clientH);
+#if !defined(GCLIENT_STANDALONE_BUILD)
             if (readyForInput && (wParam == SIZE_RESTORED || wParam == SIZE_MAXIMIZED) &&
                 clientW > 0 && clientH > 0) {
                 if (auto* eglView = dynamic_cast<ax::RenderViewImpl*>(ax::Director::getInstance()->getRenderView())) {
@@ -186,6 +198,7 @@ LRESULT CALLBACK Win32DesktopBridge::subclassProc(HWND hwnd, UINT msg, WPARAM wP
                     if (auto* app = ax::Application::getInstance()) app->applicationWillEnterForeground();
                 }
             }
+#endif
             break;
         }
         default:
@@ -208,7 +221,8 @@ void Win32DesktopBridge::toggleFullscreen() {
             ::GetMonitorInfoW(::MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
             const LONG_PTR borderlessStyle =
                 (m_savedStyle & ~static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)) |
-                static_cast<LONG_PTR>(WS_POPUP | WS_VISIBLE);
+                static_cast<LONG_PTR>(WS_POPUP) |
+                (m_savedStyle & static_cast<LONG_PTR>(WS_VISIBLE));
             const LONG_PTR borderlessExStyle =
                 m_savedExStyle & ~static_cast<LONG_PTR>(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
             ::SetWindowLongPtrW(m_hwnd, GWL_STYLE, borderlessStyle);
@@ -218,6 +232,10 @@ void Win32DesktopBridge::toggleFullscreen() {
                 mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
                 SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
             m_fullscreen = true;
+            gclient::diagnostics::CrashAndTelemetry::log(
+                gclient::diagnostics::LogLevel::Info,
+                "Win32DesktopBridge",
+                "toggleFullscreen fullscreen=1");
         }
     } else {
         ::SetWindowLongPtrW(m_hwnd, GWL_STYLE, m_savedStyle);
@@ -226,6 +244,10 @@ void Win32DesktopBridge::toggleFullscreen() {
         ::SetWindowPos(m_hwnd, nullptr, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         m_fullscreen = false;
+        gclient::diagnostics::CrashAndTelemetry::log(
+            gclient::diagnostics::LogLevel::Info,
+            "Win32DesktopBridge",
+            "toggleFullscreen fullscreen=0");
     }
 #endif
 }
@@ -233,11 +255,18 @@ void Win32DesktopBridge::toggleFullscreen() {
 void Win32DesktopBridge::toggleMute() {
     const bool nextMuted = !m_muted.load(std::memory_order_acquire);
     m_muted.store(nextMuted, std::memory_order_release);
+#if !defined(GCLIENT_STANDALONE_BUILD)
     if (auto* audio = CocosDenshion::SimpleAudioEngine::sharedEngine()) {
         const float vol = nextMuted ? 0.0f : 1.0f;
         audio->setBackgroundMusicVolume(vol);
         audio->setEffectsVolume(vol);
     }
+#endif
+    gclient::diagnostics::CrashAndTelemetry::log(
+        gclient::diagnostics::LogLevel::Info,
+        "Win32DesktopBridge",
+        "toggleMute muted=%d",
+        nextMuted ? 1 : 0);
 }
 
 std::string Win32DesktopBridge::pickImageFileDialog() {

@@ -27,6 +27,14 @@ public:
     void toggleMute();
     void setInitialMuted(bool muted) noexcept { m_muted.store(muted, std::memory_order_release); }
     bool isMuted() const noexcept { return m_muted.load(std::memory_order_acquire); }
+    bool isFullscreen() const noexcept { return m_fullscreen; }
+    bool isAttached() const noexcept {
+#ifdef _WIN32
+        return m_hwnd != nullptr;
+#else
+        return false;
+#endif
+    }
 
     void setInputTraceEnabled(bool enabled) noexcept {
         m_traceInput.store(enabled, std::memory_order_release);

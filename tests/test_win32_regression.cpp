@@ -27,6 +27,7 @@
 #include "net/LCPacket.h"
 #include "platform/BtPlatformWin32.h"
 #include "platform/tolua_Platform.h"
+#include "ui/Win32DesktopBridge.h"
 #include "ui/ZYWebViewWin32.h"
 #include "update/AtomicHotUpdater.h"
 
@@ -62,6 +63,7 @@ extern "C" {
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -5794,6 +5796,158 @@ bool testM3NetworkResilienceKeepaliveAndOldestTimestampParity() {
     return true;
 }
 
+bool testWin32DesktopBridgeShortcutsAndTelemetry() {
+    ScopedDiagnosticsSession diag("kestrel_desktop_bridge_test", "kestrel_bridge");
+    REQUIRE_TRUE(diag.installed);
+
+    auto& bridge = gclient::ui::Win32DesktopBridge::instance();
+    bridge.detach();
+    bridge.setInitialMuted(false);
+    auto resetBridge = makeScopeExit([&]() {
+        bridge.detach();
+        bridge.setInitialMuted(false);
+    });
+
+    // 29A: Initial mute + direct toggleMute() transitions
+    bridge.setInitialMuted(true);
+    REQUIRE_TRUE(bridge.isMuted());
+
+    bridge.toggleMute();
+    REQUIRE_FALSE(bridge.isMuted());
+
+    bridge.toggleMute();
+    REQUIRE_TRUE(bridge.isMuted());
+
+    // 29B: toggleFullscreen() while detached must remain a safe no-op
+    REQUIRE_FALSE(bridge.isAttached());
+    bridge.toggleFullscreen();
+    REQUIRE_FALSE(bridge.isFullscreen());
+
+#ifdef _WIN32
+    {
+        auto* plat = bt::Platform::getInstance();
+        REQUIRE_TRUE(plat != nullptr);
+        std::mutex logMu;
+        std::vector<std::string> platLogs;
+        plat->setLogHandler([&](const std::string& level, const std::string& message) {
+            std::lock_guard<std::mutex> lk(logMu);
+            platLogs.push_back("[" + level + "] " + message);
+        });
+        auto clearPlatLog = makeScopeExit([&]() {
+            plat->setLogHandler(nullptr);
+        });
+
+        static const wchar_t* kBridgeCls = L"KestrelWin32DesktopBridgeProbe";
+        const HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &::DefWindowProcW;
+        wc.hInstance = hInst;
+        wc.lpszClassName = kBridgeCls;
+        ::RegisterClassExW(&wc);
+
+        HWND hwnd = ::CreateWindowExW(
+            0, kBridgeCls, L"DesktopBridgeProbe", WS_POPUP,
+            0, 0, 1136, 640, nullptr, nullptr, hInst, nullptr);
+        REQUIRE_TRUE(hwnd != nullptr);
+        auto cleanupWindow = makeScopeExit([&]() {
+            bridge.detach();
+            if (hwnd && ::IsWindow(hwnd)) {
+                ::DestroyWindow(hwnd);
+            }
+            ::UnregisterClassW(kBridgeCls, hInst);
+        });
+
+        MSG msg{};
+        ::PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
+
+        bridge.attachToWindow(hwnd);
+        REQUIRE_TRUE(bridge.isAttached());
+        REQUIRE_FALSE(bridge.isFullscreen());
+
+        BYTE savedKeys[256]{};
+        REQUIRE_TRUE(::GetKeyboardState(savedKeys) != FALSE);
+        auto restoreKeys = makeScopeExit([&]() {
+            ::SetKeyboardState(savedKeys);
+        });
+
+        BYTE noCtrlKeys[256]{};
+        std::memcpy(noCtrlKeys, savedKeys, sizeof(noCtrlKeys));
+        noCtrlKeys[VK_CONTROL] = 0;
+        noCtrlKeys[VK_LCONTROL] = 0;
+        noCtrlKeys[VK_RCONTROL] = 0;
+        REQUIRE_TRUE(::SetKeyboardState(noCtrlKeys) != FALSE);
+
+        // 29C: VK_ESCAPE triggers bt::Platform::onPressBack()
+        ::SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+        bool sawBack = false;
+        {
+            std::lock_guard<std::mutex> lk(logMu);
+            for (const auto& entry : platLogs) {
+                if (entry.find("onPressBack ignored on Win32") != std::string::npos) {
+                    sawBack = true;
+                    break;
+                }
+            }
+        }
+        REQUIRE_TRUE(sawBack);
+
+        // 29D: VK_F11 toggles fullscreen and ignores key auto-repeat (bit 30)
+        ::SendMessageW(hwnd, WM_KEYDOWN, VK_F11, 0);
+        REQUIRE_TRUE(bridge.isFullscreen());
+        ::SendMessageW(hwnd, WM_KEYDOWN, VK_F11, static_cast<LPARAM>(1LL << 30));
+        REQUIRE_TRUE(bridge.isFullscreen());
+        ::SendMessageW(hwnd, WM_KEYDOWN, VK_F11, 0);
+        REQUIRE_FALSE(bridge.isFullscreen());
+
+        // 29E: Plain 'M' without VK_CONTROL must NOT toggle mute
+        REQUIRE_TRUE(bridge.isMuted());
+        ::SendMessageW(hwnd, WM_KEYDOWN, 'M', 0);
+        REQUIRE_TRUE(bridge.isMuted());
+
+        // 29F: Ctrl+M toggles mute and ignores key auto-repeat (bit 30)
+        BYTE ctrlKeys[256]{};
+        std::memcpy(ctrlKeys, noCtrlKeys, sizeof(ctrlKeys));
+        ctrlKeys[VK_CONTROL] = 0x80;
+        REQUIRE_TRUE(::SetKeyboardState(ctrlKeys) != FALSE);
+
+        ::SendMessageW(hwnd, WM_KEYDOWN, 'M', 0);
+        REQUIRE_FALSE(bridge.isMuted());
+        ::SendMessageW(hwnd, WM_KEYDOWN, 'M', static_cast<LPARAM>(1LL << 30));
+        REQUIRE_FALSE(bridge.isMuted());
+        ::SendMessageW(hwnd, WM_KEYDOWN, 'M', 0);
+        REQUIRE_TRUE(bridge.isMuted());
+
+        // 29G: WM_NCDESTROY auto-detaches bridge cleanly
+        ::DestroyWindow(hwnd);
+        hwnd = nullptr;
+        REQUIRE_FALSE(bridge.isAttached());
+        REQUIRE_FALSE(bridge.isFullscreen());
+    }
+#endif
+
+    // 29H: Verify CrashAndTelemetry log file recorded genuine Win32DesktopBridge markers
+    gclient::diagnostics::CrashAndTelemetry::flushLogs();
+    std::string logText;
+    std::error_code ec;
+    const fs::path logsDir = diag.tempRoot.path / "logs";
+    for (const auto& entry : fs::directory_iterator(logsDir, ec)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".log") {
+            std::ifstream ifs(entry.path(), std::ios::binary);
+            std::string chunk((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            logText += chunk;
+        }
+    }
+    REQUIRE_FALSE(logText.empty());
+    REQUIRE_TRUE(logText.find("[Win32DesktopBridge] toggleMute muted=0") != std::string::npos);
+    REQUIRE_TRUE(logText.find("[Win32DesktopBridge] toggleMute muted=1") != std::string::npos);
+#ifdef _WIN32
+    REQUIRE_TRUE(logText.find("[Win32DesktopBridge] toggleFullscreen fullscreen=1") != std::string::npos);
+    REQUIRE_TRUE(logText.find("[Win32DesktopBridge] toggleFullscreen fullscreen=0") != std::string::npos);
+#endif
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -5826,5 +5980,6 @@ int main() {
     suite.run("26_M3_NetResilienceBaseProxyWarn_And_LoopbackHttpResilience", testM3NetResilienceBaseProxyWarnAndLoopbackHttpResilience);
     suite.run("27_M3_ArmatureAnimation_PlayWithIndex_4ArgCompat", testM3ArmatureAnimationPlayWithIndex4ArgCompat);
     suite.run("28_M3_NetworkResilience_KeepaliveAndOldestTimestampParity", testM3NetworkResilienceKeepaliveAndOldestTimestampParity);
+    suite.run("29_CG1_Win32DesktopBridge_Shortcuts_Mute_Fullscreen_Telemetry", testWin32DesktopBridgeShortcutsAndTelemetry);
     return suite.finishWithBanner();
 }

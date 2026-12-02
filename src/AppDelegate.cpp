@@ -1758,6 +1758,10 @@ bool AppDelegate::applicationDidFinishLaunching() {
 
     gclient::ui::Win32DesktopBridge::instance().setInitialMuted(m_config.muteAudio);
     if (m_config.muteAudio) {
+        diagnostics::CrashAndTelemetry::log(
+            diagnostics::LogLevel::Info,
+            "Win32DesktopBridge",
+            "initialAudioState muted=1");
         if (auto* audio = CocosDenshion::SimpleAudioEngine::sharedEngine()) {
             audio->setBackgroundMusicVolume(0.0f);
             audio->setEffectsVolume(0.0f);
