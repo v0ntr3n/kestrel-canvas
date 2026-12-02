@@ -5088,7 +5088,13 @@ bool testM3NetResilienceBaseProxyWarnAndLoopbackHttpResilience() {
             local BaseProxy = {}
             BaseProxy.__index = BaseProxy
             function BaseProxy:new()
-                return setmetatable({ _isloading = true, _checkGen = 7 }, BaseProxy)
+                return setmetatable({
+                    _isCheckingData = true,
+                    _numUnavailable = 2,
+                    _moduleRequestTime = 1,
+                    dataAvialableCallback = function() end,
+                    _checkGen = 7,
+                }, BaseProxy)
             end
             function BaseProxy:_moduleRequest() end
             function BaseProxy:_onModuleDataAvailable()
@@ -5110,7 +5116,10 @@ bool testM3NetResilienceBaseProxyWarnAndLoopbackHttpResilience() {
 
             local bp = BaseProxy:new()
             bp:_onModuleDataAvailable({ ok = true })
-            assert(bp._isloading == false, "BaseProxy failure must reset _isloading via _resetProxyOnFailure!")
+            assert(bp._isCheckingData == false, "BaseProxy failure must reset _isCheckingData via _resetProxyOnFailure!")
+            assert(bp._numUnavailable == 0, "BaseProxy failure must reset _numUnavailable via _resetProxyOnFailure!")
+            assert(bp._moduleRequestTime == 0, "BaseProxy failure must decrement _moduleRequestTime via _resetProxyOnFailure!")
+            assert(bp.dataAvialableCallback == nil, "BaseProxy failure must clear dataAvialableCallback via _resetProxyOnFailure!")
 
             local foundWarn = false
             for _, line in ipairs(_G.__NR_LOGS) do
