@@ -853,6 +853,33 @@ int hook_ArmatureAnimation_resume(lua_State* L) {
     return 0;
 }
 
+int hook_ArmatureAnimation_playWithIndex(lua_State* L) {
+    tolua_Error err{};
+    auto* self = lb::getAxObject<cocostudio::ArmatureAnimation>(L, 1, "ccs.ArmatureAnimation");
+    if (!self) {
+        if (!tolua_isusertype(L, 1, "ccs.ArmatureAnimation", 0, &err)) {
+            tolua_error(L, "#ferror in function 'ccs.ArmatureAnimation:playWithIndex'.", &err);
+            return 0;
+        }
+        return luaL_error(L, "invalid 'self' in function 'ccs.ArmatureAnimation:playWithIndex'");
+    }
+
+    lb::ArmaturePlayWithIndexArgs args{};
+    char errBuf[256]{};
+    if (!lb::parseArmaturePlayWithIndexArgs(L, args, errBuf, sizeof(errBuf))) {
+        return luaL_error(L, "%s", errBuf);
+    }
+
+    auto* animData = self->getAnimationData();
+    if (!animData || args.animationIndex < 0 ||
+        static_cast<size_t>(args.animationIndex) >= animData->movementNames.size()) {
+        return 0;
+    }
+
+    self->playWithIndex(args.animationIndex, args.durationTo, args.loop);
+    return 0;
+}
+
 int hook_Armature_create(lua_State* L) {
     const int argc = lua_gettop(L) - 1;
     ax::extension::GClientArmature* arm = nullptr;
@@ -4143,6 +4170,7 @@ void RegisterAssetLoaderHooks(lua_State* L) {
         {"stop", hook_ArmatureAnimation_stop},
         {"pause", hook_ArmatureAnimation_pause},
         {"resume", hook_ArmatureAnimation_resume},
+        {"playWithIndex", hook_ArmatureAnimation_playWithIndex},
     };
     static constexpr luaL_Reg kArmatureHooks[] = {
         {"create", hook_Armature_create},

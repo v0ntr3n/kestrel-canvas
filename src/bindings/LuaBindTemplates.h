@@ -11,6 +11,7 @@ extern "C" {
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <span>
 #include <string>
 #include <string_view>
@@ -246,6 +247,74 @@ inline void registerMethodTable(lua_State* L, int tableIdx, std::span<const luaL
             lua_setfield(L, absIdx, r.name);
         }
     }
+}
+
+struct ArmaturePlayWithIndexArgs {
+    int animationIndex = 0;
+    int durationTo = -1;
+    int loop = -1;
+};
+
+// Parses Cocos2d-x 2.2.6 / Axmol `ccs.ArmatureAnimation:playWithIndex` arguments:
+//   (self, animationIndex [, durationTo, durationTween, loop])
+// `durationTween` (arg #3, stack index 4) is accepted for 4-arg 2.2.6 compat and ignored
+// when forwarding to Axmol's 3-arg `playWithIndex(animationIndex, durationTo, loop)`.
+// Uses a caller-provided buffer so errors can be passed to `luaL_error` without C++
+// objects live on the stack across longjmp.
+inline bool parseArmaturePlayWithIndexArgs(
+    lua_State* L,
+    ArmaturePlayWithIndexArgs& out,
+    char* errBuf,
+    size_t errBufSize) noexcept
+{
+    auto setErr = [&](const char* msg) {
+        if (errBuf && errBufSize > 0) {
+            std::snprintf(errBuf, errBufSize, "%s", msg ? msg : "invalid arguments");
+        }
+    };
+
+    const int argc = lua_gettop(L) - 1;
+    if (argc < 1 || argc > 4) {
+        if (errBuf && errBufSize > 0) {
+            std::snprintf(
+                errBuf,
+                errBufSize,
+                "ccs.ArmatureAnimation:playWithIndex has wrong number of arguments: %d, was expecting 1..4",
+                argc);
+        }
+        return false;
+    }
+    if (!lua_isnumber(L, 2)) {
+        setErr("ccs.ArmatureAnimation:playWithIndex argument #1 (animationIndex) must be a number");
+        return false;
+    }
+    if (argc >= 2 && !lua_isnoneornil(L, 3) && !lua_isnumber(L, 3)) {
+        setErr("ccs.ArmatureAnimation:playWithIndex argument #2 (durationTo) must be a number or nil");
+        return false;
+    }
+    if (argc >= 3 && !lua_isnoneornil(L, 4) && !lua_isnumber(L, 4)) {
+        setErr("ccs.ArmatureAnimation:playWithIndex argument #3 (durationTween) must be a number or nil");
+        return false;
+    }
+    if (argc >= 4 && !lua_isnoneornil(L, 5) && !lua_isnumber(L, 5) && !lua_isboolean(L, 5)) {
+        setErr("ccs.ArmatureAnimation:playWithIndex argument #4 (loop) must be a number, boolean, or nil");
+        return false;
+    }
+
+    out.animationIndex = static_cast<int>(lua_tonumber(L, 2));
+    out.durationTo = (argc >= 2 && lua_isnumber(L, 3)) ? static_cast<int>(lua_tonumber(L, 3)) : -1;
+    if (argc >= 4) {
+        if (lua_isboolean(L, 5)) {
+            out.loop = (lua_toboolean(L, 5) != 0) ? 1 : 0;
+        } else if (lua_isnumber(L, 5)) {
+            out.loop = static_cast<int>(lua_tonumber(L, 5));
+        } else {
+            out.loop = -1;
+        }
+    } else {
+        out.loop = -1;
+    }
+    return true;
 }
 
 // ============================================================================

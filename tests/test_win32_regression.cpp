@@ -18,6 +18,7 @@
 #include <GL/gl.h>
 #include <GL/glext.h>
 #endif
+#include "bindings/LuaBindTemplates.h"
 #include "bindings/NetworkResilienceHook.h"
 #include "diagnostics/CrashAndTelemetry.h"
 #include "net/Amf3Module.h"
@@ -5439,6 +5440,128 @@ bool testM3NetResilienceBaseProxyWarnAndLoopbackHttpResilience() {
     return true;
 }
 
+bool testM3ArmatureAnimationPlayWithIndex4ArgCompat() {
+    struct MockArmatureAnimation {
+        struct Call {
+            int animationIndex = 0;
+            int durationTo = -1;
+            int loop = -1;
+        };
+        int movementCount = 5;
+        std::vector<Call> calls;
+    };
+
+    MockArmatureAnimation mockAnim{};
+    ScopedLuaVm vm(false);
+    REQUIRE_TRUE(vm.L != nullptr);
+
+    auto playWithIndexThunk = [](lua_State* L) -> int {
+        auto** ud = static_cast<MockArmatureAnimation**>(luaL_checkudata(L, 1, "ccs.ArmatureAnimation"));
+        if (!ud || !*ud) {
+            return luaL_error(L, "invalid 'self' in function 'ccs.ArmatureAnimation:playWithIndex'");
+        }
+        gclient::lua_bind::ArmaturePlayWithIndexArgs args{};
+        char errBuf[256]{};
+        if (!gclient::lua_bind::parseArmaturePlayWithIndexArgs(L, args, errBuf, sizeof(errBuf))) {
+            return luaL_error(L, "%s", errBuf);
+        }
+        if (args.animationIndex < 0 || args.animationIndex >= (*ud)->movementCount) {
+            return 0;
+        }
+        (*ud)->calls.push_back({args.animationIndex, args.durationTo, args.loop});
+        return 0;
+    };
+
+    luaL_newmetatable(vm.L, "ccs.ArmatureAnimation");
+    lua_pushvalue(vm.L, -1);
+    lua_setfield(vm.L, -2, "__index");
+    lua_pushcfunction(vm.L, +playWithIndexThunk);
+    lua_setfield(vm.L, -2, "playWithIndex");
+
+    lua_newtable(vm.L);
+    lua_pushvalue(vm.L, -2);
+    lua_setfield(vm.L, -2, "ArmatureAnimation");
+    lua_setglobal(vm.L, "ccs");
+    lua_pop(vm.L, 1);
+
+    auto** box = static_cast<MockArmatureAnimation**>(lua_newuserdata(vm.L, sizeof(MockArmatureAnimation*)));
+    *box = &mockAnim;
+    luaL_getmetatable(vm.L, "ccs.ArmatureAnimation");
+    lua_setmetatable(vm.L, -2);
+    lua_setglobal(vm.L, "__anim");
+
+    REQUIRE_TRUE(vm.execChecked(R"LUA(
+        -- 1..4 arg valid calls (including HeroStarUpUIAdapter.lua:421 exact 4-arg pattern)
+        __anim:playWithIndex(0)
+        __anim:playWithIndex(2, 15)
+        __anim:playWithIndex(1, 7, 99)
+        __anim:playWithIndex(0, -1, -1, 1)
+        __anim:playWithIndex(3, 10, -1, 0)
+        __anim:playWithIndex(4, nil, nil, 1)
+        __anim:playWithIndex(1, -1, -1, true)
+
+        -- Out-of-bounds indices must be ignored safely without throwing
+        __anim:playWithIndex(-1, -1, -1, 1)
+        __anim:playWithIndex(99, -1, -1, 1)
+
+        -- Invalid arg counts, types, and self must raise clean Lua errors (no crash)
+        local ok0, err0 = pcall(__anim.playWithIndex, __anim)
+        assert(not ok0 and string.find(tostring(err0), "wrong number of arguments: 0, was expecting 1..4", 1, true), tostring(err0))
+
+        local ok5, err5 = pcall(__anim.playWithIndex, __anim, 0, -1, -1, 1, 0)
+        assert(not ok5 and string.find(tostring(err5), "wrong number of arguments: 5, was expecting 1..4", 1, true), tostring(err5))
+
+        local okType = pcall(__anim.playWithIndex, __anim, "idle")
+        assert(not okType)
+
+        local okBadDt = pcall(__anim.playWithIndex, __anim, 0, "bad")
+        assert(not okBadDt)
+
+        local okBadTween = pcall(__anim.playWithIndex, __anim, 0, -1, {})
+        assert(not okBadTween)
+
+        local okBadLoop = pcall(__anim.playWithIndex, __anim, 0, -1, -1, {})
+        assert(not okBadLoop)
+
+        local okNilSelf = pcall(ccs.ArmatureAnimation.playWithIndex, nil, 0)
+        assert(not okNilSelf)
+
+        local okTblSelf = pcall(ccs.ArmatureAnimation.playWithIndex, {}, 0)
+        assert(not okTblSelf)
+    )LUA", "27 ArmatureAnimation playWithIndex FAIL"));
+
+    REQUIRE_EQ(mockAnim.calls.size(), static_cast<size_t>(7));
+    REQUIRE_EQ(mockAnim.calls[0].animationIndex, 0);
+    REQUIRE_EQ(mockAnim.calls[0].durationTo, -1);
+    REQUIRE_EQ(mockAnim.calls[0].loop, -1);
+
+    REQUIRE_EQ(mockAnim.calls[1].animationIndex, 2);
+    REQUIRE_EQ(mockAnim.calls[1].durationTo, 15);
+    REQUIRE_EQ(mockAnim.calls[1].loop, -1);
+
+    REQUIRE_EQ(mockAnim.calls[2].animationIndex, 1);
+    REQUIRE_EQ(mockAnim.calls[2].durationTo, 7);
+    REQUIRE_EQ(mockAnim.calls[2].loop, -1);
+
+    REQUIRE_EQ(mockAnim.calls[3].animationIndex, 0);
+    REQUIRE_EQ(mockAnim.calls[3].durationTo, -1);
+    REQUIRE_EQ(mockAnim.calls[3].loop, 1);
+
+    REQUIRE_EQ(mockAnim.calls[4].animationIndex, 3);
+    REQUIRE_EQ(mockAnim.calls[4].durationTo, 10);
+    REQUIRE_EQ(mockAnim.calls[4].loop, 0);
+
+    REQUIRE_EQ(mockAnim.calls[5].animationIndex, 4);
+    REQUIRE_EQ(mockAnim.calls[5].durationTo, -1);
+    REQUIRE_EQ(mockAnim.calls[5].loop, 1);
+
+    REQUIRE_EQ(mockAnim.calls[6].animationIndex, 1);
+    REQUIRE_EQ(mockAnim.calls[6].durationTo, -1);
+    REQUIRE_EQ(mockAnim.calls[6].loop, 1);
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -5469,5 +5592,6 @@ int main() {
     suite.run("24_M1_SpriteBatchNodeCompat_And_NumberPlistPvrCczToPng", testM1SpriteBatchNodeCompatAndNumberPlistPvrCczToPng);
     suite.run("25_M3_PlistbStemAndDummyFallback_And_ConditionalGameEndpointEnv", testM3PlistbFallbackAndConditionalGameEndpointEnv);
     suite.run("26_M3_NetResilienceBaseProxyWarn_And_LoopbackHttpResilience", testM3NetResilienceBaseProxyWarnAndLoopbackHttpResilience);
+    suite.run("27_M3_ArmatureAnimation_PlayWithIndex_4ArgCompat", testM3ArmatureAnimationPlayWithIndex4ArgCompat);
     return suite.finishWithBanner();
 }
