@@ -5562,6 +5562,238 @@ bool testM3ArmatureAnimationPlayWithIndex4ArgCompat() {
     return true;
 }
 
+bool testM3NetworkResilienceKeepaliveAndOldestTimestampParity() {
+    ScopedLuaVm vm(true);
+    REQUIRE_TRUE(vm.L != nullptr);
+    gclient::bindings::InstallNetworkResilienceHookImpl(vm.L);
+
+    REQUIRE_TRUE(vm.execChecked(R"LUA(
+        _G.amf3 = require("amf3")
+        _G.__KA_LOGS = {}
+        _G.__KA_MSGBOXES = {}
+        _G.CCLuaLog = function(msg)
+            table.insert(_G.__KA_LOGS, tostring(msg))
+        end
+        _G.CCMessageBox = function(msg, title)
+            table.insert(_G.__KA_MSGBOXES, { msg = tostring(msg), title = tostring(title) })
+        end
+        _G.Logger = {
+            showTrace = function() end,
+            showWarning = function() end,
+            showFatal = function() end,
+        }
+        _G.sendNotification = function() end
+
+        local mockTime = 1000
+        _G.os = _G.os or {}
+        _G.os.time = function() return mockTime end
+
+        package.preload["game.modules.reconnect.ReconnectProxy"] = function()
+            local rp = { isBanSendMsg = function() return false end, start = function() end }
+            return { ins = function() return rp end }
+        end
+
+        package.preload["system.Network"] = function()
+            local M = { kETClosedEvent = "Network.onClosed" }
+            M.__index = M
+            function M:new()
+                return setmetatable({
+                    mToken = "tok_1",
+                    mOffset = 0,
+                    mId = 1,
+                    mContext = {},
+                    _timestamp_map = {},
+                    _timestamp_last_send = nil,
+                    _lastSendTime = mockTime,
+                    _lastRecvTime = mockTime,
+                    _awaitingPongSince = nil,
+                    log_print = {},
+                }, M)
+            end
+            function M:ins()
+                M._ins = M._ins or M:new()
+                return M._ins
+            end
+            function M:_refreshOldestSendTimestamp()
+                if type(self._timestamp_map) ~= "table" then
+                    self._timestamp_last_send = nil
+                    return nil
+                end
+                local oldest = nil
+                for _, ts in pairs(self._timestamp_map) do
+                    if type(ts) == "number" and (oldest == nil or ts < oldest) then
+                        oldest = ts
+                    end
+                end
+                self._timestamp_last_send = oldest
+                return oldest
+            end
+            function M:onClosed() error("unpatched onClosed") end
+            function M:onBodyData() error("unpatched onBodyData") end
+            function M:sendMsg() error("unpatched sendMsg") end
+            function M:goReconnect() end
+            function M:regPushCallback(method, cb)
+                self.mContext[method] = { cb, {}, true }
+            end
+            return M
+        end
+
+        -- Secondary network module WITHOUT _refreshOldestSendTimestamp to verify fallback scan
+        package.preload["game.modules.superMap.MapChannelNetwork"] = function()
+            local S = { kETClosedEvent = "MapNetwork.onClosed" }
+            S.__index = S
+            function S:new()
+                return setmetatable({
+                    mToken = "tok_sub",
+                    mId = 1,
+                    mContext = {},
+                    _timestamp_map = {},
+                }, S)
+            end
+            function S:onClosed() error("unpatched secondary onClosed") end
+            function S:onBodyData() error("unpatched secondary onBodyData") end
+            function S:sendMsg() error("unpatched secondary sendMsg") end
+            return S
+        end
+
+        local Network = require("system.Network")
+        local net = Network:ins()
+        _G.g = {
+            network = net,
+            networkUtil = { start = function() end, stop = function() end },
+            mainData = { networkCloseResetDatas = function() end },
+            noteConst = { NETWORK_CLOSE = "NETWORK_CLOSE" },
+            timeManager = { setOffset = function() end },
+            host = "127.0.0.1",
+            pid = "p_ka",
+        }
+        _G.__gclient_apply_net_resilience_sweep()
+
+        local sentCount = 0
+        local mockConn = {
+            send = function() sentCount = sentCount + 1; return true end,
+            close = function() end,
+        }
+        net.mConn = mockConn
+
+        -- 1. sendMsg sets _lastSendTime and preserves oldest _timestamp_last_send
+        mockTime = 1010
+        local cb1Ran = false
+        local k1 = net:sendMsg("timeMachineCopy.getList", function() cb1Ran = true end, {})
+        assert(type(k1) == "string")
+        assert(net._lastSendTime == 1010, "sendMsg must update _lastSendTime")
+        assert(net._timestamp_map[k1] == 1010)
+        assert(net._timestamp_last_send == 1010)
+
+        mockTime = 1015
+        local cb2Ran = false
+        local k2 = net:sendMsg("copy_daily.getInfo", function() cb2Ran = true end, {})
+        assert(type(k2) == "string")
+        assert(net._lastSendTime == 1015, "sendMsg must advance _lastSendTime to latest send")
+        assert(net._timestamp_map[k1] == 1010 and net._timestamp_map[k2] == 1015)
+        assert(net._timestamp_last_send == 1010, "_timestamp_last_send must stay at oldest in-flight RPC")
+
+        -- 2. onBodyData with err == "ping" updates _lastRecvTime and clears _awaitingPongSince BEFORE early return
+        net._awaitingPongSince = 1020
+        mockTime = 1021
+        net:onBodyData(amf3.encode({ err = "ping", time = 1021 }), "\0\0\0\0\0\0\0\0")
+        assert(net._lastRecvTime == 1021, "ping reply must update _lastRecvTime")
+        assert(net._awaitingPongSince == nil, "ping reply must clear _awaitingPongSince")
+        assert(net._timestamp_last_send == 1010, "ping reply must not clobber in-flight _timestamp_last_send")
+        assert(#_G.__KA_MSGBOXES == 0, "ping reply must not trigger CCMessageBox")
+
+        -- 3. Interleaved pending callbacks: completing k1 recomputes _timestamp_last_send to k2 (1015), not nil
+        mockTime = 1022
+        net:onBodyData(amf3.encode({ err = "ok", callback = { callbackName = k1 }, ret = { ok = 1 } }), "\0\0\0\0\0\0\0\0")
+        assert(cb1Ran == true)
+        assert(net._lastRecvTime == 1022)
+        assert(net._timestamp_map[k1] == nil and net._timestamp_map[k2] == 1015)
+        assert(net._timestamp_last_send == 1015, "completing k1 must recompute _timestamp_last_send to remaining k2")
+
+        -- Server push (no callback) must also refresh _lastRecvTime, clear _awaitingPongSince, and keep k2's timestamp
+        net._awaitingPongSince = 1022
+        mockTime = 1023
+        net:onBodyData(amf3.encode({ err = "ok", ret = { push = 1 } }), "\0\0\0\0\0\0\0\0")
+        assert(net._lastRecvTime == 1023)
+        assert(net._awaitingPongSince == nil)
+        assert(net._timestamp_last_send == 1015, "push packet must preserve remaining in-flight _timestamp_last_send")
+
+        -- Completing final k2 clears _timestamp_last_send to nil
+        mockTime = 1024
+        net:onBodyData(amf3.encode({ err = "ok", callback = { callbackName = k2 }, ret = { ok = 2 } }), "\0\0\0\0\0\0\0\0")
+        assert(cb2Ran == true)
+        assert(net._lastRecvTime == 1024)
+        assert(net._timestamp_last_send == nil, "completing final RPC must clear _timestamp_last_send to nil")
+
+        -- Interleaved error response: k3 errors while k4 remains pending -> _timestamp_last_send becomes k4's timestamp
+        mockTime = 1025
+        local k3 = net:sendMsg("hero.upgrade", function() end, {})
+        mockTime = 1026
+        local k4 = net:sendMsg("bag.use", function() end, {})
+        assert(net._timestamp_last_send == 1025)
+        mockTime = 1027
+        net:onBodyData(amf3.encode({ err = "insufficient_gold", callback = { callbackName = k3 } }), "\0\0\0\0\0\0\0\0")
+        assert(net._lastRecvTime == 1027)
+        assert(net._timestamp_map[k3] == nil and net._timestamp_map[k4] == 1026)
+        assert(net._timestamp_last_send == 1026, "error on k3 must recompute _timestamp_last_send to remaining k4")
+        mockTime = 1028
+        net:onBodyData(amf3.encode({ err = "ok", callback = { callbackName = k4 }, ret = {} }), "\0\0\0\0\0\0\0\0")
+        assert(net._timestamp_last_send == nil)
+
+        -- Corrupt/undecodable packet must NOT bump _lastRecvTime or clear _awaitingPongSince
+        net._awaitingPongSince = 1030
+        mockTime = 1031
+        net:onBodyData("\255\000\254corrupt", "\0\0\0\0\0\0\0\0")
+        assert(net._lastRecvTime == 1028, "corrupt packet must not advance _lastRecvTime")
+        assert(net._awaitingPongSince == 1030, "corrupt packet must not clear _awaitingPongSince")
+
+        -- 4. onClosed clears _awaitingPongSince, _lastSendTime, _lastRecvTime alongside _timestamp_map / _timestamp_last_send
+        mockTime = 1032
+        local k5 = net:sendMsg("arena.enter", function() end, {})
+        assert(net._lastSendTime == 1032 and net._timestamp_last_send == 1032)
+        net:onClosed()
+        assert(net.mConn == nil)
+        assert(next(net._timestamp_map) == nil)
+        assert(net._timestamp_last_send == nil, "onClosed must clear _timestamp_last_send")
+        assert(net._awaitingPongSince == nil, "onClosed must clear _awaitingPongSince")
+        assert(net._lastSendTime == nil, "onClosed must clear _lastSendTime")
+        assert(net._lastRecvTime == nil, "onClosed must clear _lastRecvTime")
+
+        -- 5. Secondary Network fallback (without _refreshOldestSendTimestamp method)
+        local SubNet = require("game.modules.superMap.MapChannelNetwork")
+        local snet = SubNet:new()
+        snet.mConn = mockConn
+        mockTime = 2000
+        local sk1 = snet:sendMsg("map.enter", function() end, {})
+        mockTime = 2005
+        local sk2 = snet:sendMsg("map.move", function() end, {})
+        assert(snet._lastSendTime == 2005)
+        assert(snet._timestamp_last_send == 2000)
+
+        snet._awaitingPongSince = 2006
+        mockTime = 2007
+        snet:onBodyData(amf3.encode({ err = "ping" }), "\0\0\0\0\0\0\0\0")
+        assert(snet._lastRecvTime == 2007 and snet._awaitingPongSince == nil)
+        assert(snet._timestamp_last_send == 2000)
+
+        mockTime = 2008
+        snet:onBodyData(amf3.encode({ err = "ok", callback = { callbackName = sk1 }, ret = {} }), "\0\0\0\0\0\0\0\0")
+        assert(snet._lastRecvTime == 2008)
+        assert(snet._timestamp_last_send == 2005)
+
+        mockTime = 2009
+        snet:onBodyData(amf3.encode({ err = "ok", callback = { callbackName = sk2 }, ret = {} }), "\0\0\0\0\0\0\0\0")
+        assert(snet._timestamp_last_send == nil)
+
+        snet._awaitingPongSince = 2010
+        snet:onClosed()
+        assert(snet._awaitingPongSince == nil and snet._lastSendTime == nil and snet._lastRecvTime == nil)
+        assert(sentCount >= 6)
+    )LUA", "28 NetworkResilience keepalive FAIL"));
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -5593,5 +5825,6 @@ int main() {
     suite.run("25_M3_PlistbStemAndDummyFallback_And_ConditionalGameEndpointEnv", testM3PlistbFallbackAndConditionalGameEndpointEnv);
     suite.run("26_M3_NetResilienceBaseProxyWarn_And_LoopbackHttpResilience", testM3NetResilienceBaseProxyWarnAndLoopbackHttpResilience);
     suite.run("27_M3_ArmatureAnimation_PlayWithIndex_4ArgCompat", testM3ArmatureAnimationPlayWithIndex4ArgCompat);
+    suite.run("28_M3_NetworkResilience_KeepaliveAndOldestTimestampParity", testM3NetworkResilienceKeepaliveAndOldestTimestampParity);
     return suite.finishWithBanner();
 }

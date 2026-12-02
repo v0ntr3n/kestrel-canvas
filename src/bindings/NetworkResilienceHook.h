@@ -247,11 +247,32 @@ do
     end
   end
 
+  local function _refreshOldestSendTimestampSafe(netSelf)
+    if type(netSelf) ~= "table" then return nil end
+    if type(netSelf._refreshOldestSendTimestamp) == "function" then
+      local ok, oldest = xpcall(function() return netSelf:_refreshOldestSendTimestamp() end, _tbHandler)
+      if ok then return oldest end
+    end
+    if type(netSelf._timestamp_map) ~= "table" then
+      netSelf._timestamp_last_send = nil
+      return nil
+    end
+    local oldest = nil
+    for _, ts in pairs(netSelf._timestamp_map) do
+      if type(ts) == "number" and (oldest == nil or ts < oldest) then
+        oldest = ts
+      end
+    end
+    netSelf._timestamp_last_send = oldest
+    return oldest
+  end
+
   local function _dropPendingContext(netSelf, cbKey)
     if not cbKey or type(netSelf) ~= "table" then return end
     _cancelInFlightWatchdog(netSelf, cbKey)
     if type(netSelf.mContext) == "table" then netSelf.mContext[cbKey] = nil end
     if type(netSelf._timestamp_map) == "table" then netSelf._timestamp_map[cbKey] = nil end
+    _refreshOldestSendTimestampSafe(netSelf)
   end
 
   local function _applyEnvelopeTokenAndTime(netSelf, tok, ts, isPrimary)
@@ -329,6 +350,9 @@ do
       self.mConn = nil
       self._timestamp_map = {}
       self._timestamp_last_send = nil
+      self._awaitingPongSince = nil
+      self._lastSendTime = nil
+      self._lastRecvTime = nil
 
       local closedKey = self.kETClosedEvent or "Network.onClosed"
       if type(self.mContext) == "table" and type(self.mContext[closedKey]) == "table" and type(self.mContext[closedKey][1]) == "function" then
@@ -434,7 +458,11 @@ do
       self._timestamp_map = self._timestamp_map or {}
       local nowTs = os.time()
       self._timestamp_map[callbackName] = nowTs
-      self._timestamp_last_send = nowTs
+      local oldestTs = _refreshOldestSendTimestampSafe(self)
+      if self._timestamp_last_send == nil then
+        self._timestamp_last_send = oldestTs or nowTs
+      end
+      self._lastSendTime = nowTs
 
       local function cleanupFailedSend(reason)
         _dropPendingContext(self, callbackName)
@@ -561,6 +589,9 @@ do
         end
 
         _applyEnvelopeTokenAndTime(self, data.token, data.time, isPrimary)
+        local recvNow = os.time()
+        self._lastRecvTime = recvNow
+        self._awaitingPongSince = nil
 
         if #rets == 0 then
 )LUA",
@@ -583,7 +614,7 @@ do
             if ret.err == "ping" then return end
 
             _applyEnvelopeTokenAndTime(self, data.token == nil and ret.token or nil, data.time == nil and ret.time or nil, isPrimary)
-            self._timestamp_last_send = nil
+            _refreshOldestSendTimestampSafe(self)
 
             local callbackName = (type(ret.callback) == "table") and ret.callback.callbackName or nil
             local context = (callbackName ~= nil and type(self.mContext) == "table") and self.mContext[callbackName] or nil
